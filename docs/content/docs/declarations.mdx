@@ -131,7 +131,7 @@ a service stale in practice:
 
 The `check` above is level-triggered: it compares the actual state on every
 loop, which is how the rest of Astrolabe works (see
-[the loop is the retry](./core-concepts#the-loop-is-the-retry)). For work
+[the loop is the retry](./core-concepts.mdx#the-loop-is-the-retry)). For work
 that has to happen before an upgrade, `.preInstall {}` already runs before every
 mount, upgrade mounts included.
 
