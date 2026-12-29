@@ -115,11 +115,7 @@ protocol CommandLineToolsSystem: Sendable {
     /// again. Otherwise does nothing.
     func forgetStaleReceipts() async throws
 
-    /// Creates `/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress`.
-    func placeTrigger() throws
-
-    /// Removes the trigger file, if it's there.
-    func removeTrigger() throws
+    func withTrigger<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T
 
     /// `softwareupdate --list`, parsed. Throws on a non-zero exit.
     func list() async throws -> [CLTProduct]
@@ -179,17 +175,44 @@ struct SoftwareUpdateCLT: CommandLineToolsSystem {
             .filter { $0.hasPrefix(Self.receiptPrefix) }
     }
 
-    /// Never follows a symlink: the daemon is root, and `/tmp` is anyone's.
-    func placeTrigger() throws {
-        let fd = open(Self.trigger, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        close(fd)
+    func withTrigger<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+        try await Self.withTrigger(at: Self.trigger, owner: 0, body)
     }
 
-    func removeTrigger() throws {
-        guard unlink(Self.trigger) == 0 || errno == ENOENT else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    static func withTrigger<T: Sendable>(
+        at path: String, owner: uid_t, _ body: @Sendable () async throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let flags = O_RDONLY | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
+        let fd = open(path, flags | O_CREAT, 0o644)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var held = stat()
+        guard fstat(fd, &held) == 0, held.st_mode & S_IFMT == S_IFREG, held.st_uid == owner,
+              held.st_nlink == 1, held.st_size == 0, held.st_mode & 0o022 == 0
+        else { throw POSIXError(.EPERM) }
+
+        func remove() throws {
+            var current = stat()
+            guard lstat(path, &current) == 0 else {
+                if errno == ENOENT { return }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard current.st_dev == held.st_dev, current.st_ino == held.st_ino else { throw POSIXError(.ESTALE) }
+            guard unlink(path) == 0 || errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
+        let result: T
+        do {
+            try Task.checkCancellation()
+            result = try await body()
+        } catch {
+            try remove()
+            throw error
+        }
+        try remove()
+        return result
     }
 
     func list() async throws -> [CLTProduct] {

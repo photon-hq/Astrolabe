@@ -16,7 +16,7 @@ enum CLTInstaller {
         let context = CommandLineToolsContext.current
         return try await locked(context) {
             let installed = try await context.system.installedVersion()
-            let products = try await withTrigger(context) { try await context.system.list() }
+            let products = try await context.system.withTrigger { try await context.system.list() }
             let latest = [installed, products.map(\.version).max()].compactMap { $0 }.max()
             return CLTCatalog(latestAvailable: latest)
         }
@@ -30,7 +30,7 @@ enum CLTInstaller {
             if !satisfies(observed.installed, minimum) {
                 try Task.checkCancellation()
                 try await system.forgetStaleReceipts()
-                let picked = try await withTrigger(context) {
+                let picked = try await system.withTrigger {
                     let offered = try await system.list()
                     guard let product = offered
                         .filter({ product in minimum.map { product.version >= $0 } ?? true })
@@ -77,20 +77,6 @@ enum CLTInstaller {
         defer { context.lock.signal() }
         try Task.checkCancellation()
         return try await body()
-    }
-
-    private static func withTrigger<T>(_ context: CommandLineToolsContext, _ body: () async throws -> T) async throws -> T {
-        try Task.checkCancellation()
-        try context.system.placeTrigger()
-        let result: T
-        do {
-            result = try await body()
-        } catch {
-            try context.system.removeTrigger()
-            throw error
-        }
-        try context.system.removeTrigger()
-        return result
     }
 
     private static func satisfies(_ installed: CLTVersion?, _ minimum: CLTVersion?) -> Bool {

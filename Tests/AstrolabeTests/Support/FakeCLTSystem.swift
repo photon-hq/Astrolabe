@@ -148,14 +148,15 @@ final class FakeCLTSystem: CommandLineToolsSystem, @unchecked Sendable {
         }
     }
 
-    func placeTrigger() throws {
+    func withTrigger<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
         record(.placeTrigger)
         lock.withLock { _triggerPlaced = true }
-    }
-
-    func removeTrigger() {
-        record(.removeTrigger)
-        lock.withLock { _triggerPlaced = false }
+        defer {
+            record(.removeTrigger)
+            lock.withLock { _triggerPlaced = false }
+        }
+        return try await body()
     }
 
     func list() async throws -> [CLTProduct] {
