@@ -19,56 +19,14 @@ enum TelemetryAttributes {
     static func runAttributes<App: Astrolabe>(
         _ appType: App.Type,
         mode: EngineMode,
-        records: Int
+        records: Int,
+        telemetry: (any AstrolabeTelemetry)? = nil
     ) -> [String: TelemetryValue] {
         [
             "astrolabe.engine.mode": .string(mode.rawValue),
             "astrolabe.records.count": .int(records),
-            "telemetry.backend": .string(String(describing: type(of: App.telemetry))),
+            "telemetry.backend": .string(String(describing: type(of: telemetry ?? App.telemetry))),
         ]
-    }
-
-    /// `astrolabe.pass` attributes. A pass that read a fact before its first value declares
-    /// nothing and only enforces operation deadlines; `facts_waiting` counts those facts.
-    static func passAttributes(
-        declared: Int,
-        actions: Int,
-        holds: Int,
-        factsRead: Int,
-        factsWaiting: Int
-    ) -> [String: TelemetryValue] {
-        [
-            "astrolabe.pass.declared": .int(declared),
-            "astrolabe.pass.actions": .int(actions),
-            "astrolabe.pass.holds": .int(holds),
-            "astrolabe.pass.facts_read": .int(factsRead),
-            "astrolabe.pass.facts_waiting": .int(factsWaiting),
-        ]
-    }
-
-    /// `astrolabe.facts.waiting` fields: the facts a pass read before their first value. Fact
-    /// names are Swift type names, so they are logged even when not verbose.
-    static func factsWaitingAttributes(_ facts: [String]) -> [String: TelemetryValue] {
-        [
-            "astrolabe.facts.waiting": .string(truncate(facts.joined(separator: ", "))),
-            "astrolabe.facts.waiting_count": .int(facts.count),
-        ]
-    }
-
-    /// `astrolabe.fact.read_failed` fields: which fact, whether it has a last value to keep, and
-    /// the error.
-    static func factReadFailedAttributes(
-        fact: String,
-        hasValue: Bool,
-        error: any Error,
-        verbose: Bool
-    ) -> [String: TelemetryValue] {
-        var attrs: [String: TelemetryValue] = [
-            "astrolabe.fact.name": .string(fact),
-            "astrolabe.fact.has_value": .bool(hasValue),
-        ]
-        attrs.merge(errorAttributes(error, verbose: verbose)) { _, new in new }
-        return attrs
     }
 
     /// Per-resource attributes: its kind plus a stable hash of its id.
@@ -84,7 +42,7 @@ enum TelemetryAttributes {
         return attrs
     }
 
-    /// Operation events: the resource, which operation (`rollout`, `remove`, `rollback`), and
+    /// Operation events: the resource, which operation (`check`, `rollout`, `remove`, `checkRollback`, `rollback`), and
     /// for rollouts and removals, which attempt toward the target this is.
     static func operationAttributes(
         id: String,
@@ -115,26 +73,6 @@ enum TelemetryAttributes {
         return [
             "astrolabe.operation.retry_policy": .string(name),
             "astrolabe.operation.attempts": .int(attempts),
-        ]
-    }
-
-    /// `astrolabe.declaration.duplicate_id` fields.
-    static func duplicateAttributes(id: String, count: Int, verbose: Bool) -> [String: TelemetryValue] {
-        var attrs: [String: TelemetryValue] = [
-            "astrolabe.resource.id_hash": .string(idHash(id)),
-            "astrolabe.declaration.duplicate_count": .int(count),
-        ]
-        if verbose {
-            attrs["astrolabe.resource.id"] = .string(truncate(id))
-        }
-        return attrs
-    }
-
-    /// `astrolabe.records.reset` fields.
-    static func recordsResetAttributes(reason: String, movedAside: Bool) -> [String: TelemetryValue] {
-        [
-            "astrolabe.records.reset_reason": .string(reason),
-            "astrolabe.records.moved_aside": .bool(movedAside),
         ]
     }
 

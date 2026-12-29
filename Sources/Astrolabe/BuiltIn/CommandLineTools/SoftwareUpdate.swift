@@ -4,7 +4,7 @@ import Foundation
 /// A Command Line Tools version as major.minor.patch.
 ///
 /// The receipt's `26.4.1.0.1.1745106510`, the catalog's `26.4.1`, and `16.4` (= `16.4.0`) all
-/// normalize here, so a hash never depends on where a version came from. Encoded as its
+/// normalize here, so comparisons never depend on where a version came from. Encoded as its
 /// `description`, so `records.json` reads `"26.4.1"`.
 public struct CLTVersion: Comparable, Codable, Sendable, CustomStringConvertible {
     public let major: Int
@@ -106,6 +106,10 @@ protocol CommandLineToolsSystem: Sendable {
     /// other pkgutil failure throws, so a hiccup never reads as "not installed".
     func installedVersion() async throws -> CLTVersion?
 
+    func selectionIsValid() async throws -> Bool
+    func removalState() async throws -> CLTRemovalState
+    func removeStandalone(_ expected: CLTDirectoryID) throws
+
     /// When a CLTools receipt exists but `usr/bin/git` doesn't (deleted by hand), runs
     /// `pkgutil --forget` on each `com.apple.pkg.CLTools_*` receipt so softwareupdate offers CLT
     /// again. Otherwise does nothing.
@@ -115,7 +119,7 @@ protocol CommandLineToolsSystem: Sendable {
     func placeTrigger() throws
 
     /// Removes the trigger file, if it's there.
-    func removeTrigger()
+    func removeTrigger() throws
 
     /// `softwareupdate --list`, parsed. Throws on a non-zero exit.
     func list() async throws -> [CLTProduct]
@@ -137,17 +141,17 @@ struct SoftwareUpdateCLT: CommandLineToolsSystem {
     /// `softwareupdate` lists and installs CLT only while this file exists.
     static let trigger = "/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress"
 
-    private static let pkgutil = "/usr/sbin/pkgutil"
+    static let pkgutil = "/usr/sbin/pkgutil"
     private static let softwareupdate = "/usr/sbin/softwareupdate"
     private static let xcodeSelect = "/usr/bin/xcode-select"
 
     func installedVersion() async throws -> CLTVersion? {
-        guard FileManager.default.fileExists(atPath: Self.git) else { return nil }
+        guard try Self.hasGit(at: Self.directory) else { return nil }
         let result = try await ProcessRunner.capture(Self.pkgutil, arguments: ["--pkg-info=\(Self.executablesReceipt)"])
         if !result.isSuccess, result.combined.contains("No receipt for") { return nil }
         guard result.isSuccess else { throw result.failure }
         guard let version = Self.receiptVersion(in: result.standardOutput) else {
-            throw CLTError.unreadableReceipt(output: result.combined)
+            throw CLTError.unreadableReceipt
         }
         return version
     }
@@ -160,31 +164,32 @@ struct SoftwareUpdateCLT: CommandLineToolsSystem {
     }
 
     func forgetStaleReceipts() async throws {
-        guard !FileManager.default.fileExists(atPath: Self.git) else { return }
-        let receipts = try await ProcessRunner.run(Self.pkgutil, arguments: ["--pkgs"], timeout: ProcessRunner.Timeout.probe)
-            .standardOutput
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.hasPrefix(Self.receiptPrefix) }
-        for receipt in receipts {
-            print("[Astrolabe] forgetting stale receipt \(receipt): \(Self.git) is missing")
+        guard try !Self.hasGit(at: Self.directory) else { return }
+        for receipt in try await receipts() {
+            try Task.checkCancellation()
             try await ProcessRunner.run(Self.pkgutil, arguments: ["--forget", receipt])
         }
     }
 
+    func receipts() async throws -> [String] {
+        try await ProcessRunner.run(Self.pkgutil, arguments: ["--pkgs"], timeout: ProcessRunner.Timeout.probe)
+            .standardOutput
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix(Self.receiptPrefix) }
+    }
+
     /// Never follows a symlink: the daemon is root, and `/tmp` is anyone's.
     func placeTrigger() throws {
-        var info = stat()
-        if lstat(Self.trigger, &info) == 0, info.st_mode & S_IFMT == S_IFLNK {
-            unlink(Self.trigger)
-        }
-        let fd = open(Self.trigger, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        let fd = open(Self.trigger, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         close(fd)
     }
 
-    func removeTrigger() {
-        unlink(Self.trigger)
+    func removeTrigger() throws {
+        guard unlink(Self.trigger) == 0 || errno == ENOENT else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     func list() async throws -> [CLTProduct] {
@@ -204,10 +209,32 @@ struct SoftwareUpdateCLT: CommandLineToolsSystem {
         }
     }
 
-    func ensureSelected() async throws {
+    private static func hasGit(at directory: String) throws -> Bool {
+        var info = stat()
+        guard stat("\(directory)/usr/bin/git", &info) == 0 else {
+            if errno == ENOENT { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return info.st_mode & S_IFMT == S_IFREG && info.st_mode & 0o111 != 0
+    }
+
+    func selectionIsValid() async throws -> Bool {
         let result = try await ProcessRunner.capture(Self.xcodeSelect, arguments: ["-p"])
+        if !result.isSuccess {
+            let output = result.combined.lowercased()
+            if output.contains("unable to get active developer directory") || output.contains("invalid active developer path") {
+                return false
+            }
+            throw result.failure
+        }
         let path = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if result.isSuccess, !path.isEmpty, FileManager.default.fileExists(atPath: path) { return }
+        guard path.hasPrefix("/"), !path.contains("\0") else { return false }
+        return try Self.hasGit(at: path)
+    }
+
+    func ensureSelected() async throws {
+        guard try await !selectionIsValid() else { return }
+        try Task.checkCancellation()
         try await ProcessRunner.run(Self.xcodeSelect, arguments: ["--switch", Self.directory])
     }
 }

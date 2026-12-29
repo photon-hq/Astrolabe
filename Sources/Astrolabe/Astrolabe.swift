@@ -4,19 +4,17 @@ import Foundation
 
 /// A declarative macOS configuration. The root component; like SwiftUI's `App`.
 ///
-/// `body` reads facts about the Mac with `@Fact`, in the app or in any component. The engine
-/// reads each fact from the Mac on its own schedule and runs a pass when one that `body` read
-/// changes; nothing in the app writes state.
+/// `body` reads a typed `@Environment` snapshot. Resources and probes read the Mac on their
+/// own schedules. Closing a branch pauses management without uninstalling its resources.
 ///
 /// ```swift
 /// @main
 /// struct StagingApp: Astrolabe {
-///     @Fact(\.stagingFiles) var files
+///     @Environment(\.commandLineTools) var tools
 ///
 ///     var body: some Component {
-///         for (name, contents) in files.sorted(by: { $0.key < $1.key }) {
-///             StagingFile(path: "/tmp/astrolabe-staging/\(name)", contents: contents)
-///         }
+///         CommandLineTools()
+///         if tools.isReady { Homebrew(owner: "ops") }
 ///     }
 /// }
 /// ```

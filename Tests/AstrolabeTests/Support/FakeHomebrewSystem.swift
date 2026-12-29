@@ -19,6 +19,7 @@ final class FakeHomebrewSystem: HomebrewSystem, @unchecked Sendable {
         case addToPaths
         case brewVersion(String)
         case packages
+        case packageVersion(String, Brew.PackageType)
         /// `brew <arguments>` as the user.
         case brew([String], String)
     }
@@ -169,7 +170,7 @@ final class FakeHomebrewSystem: HomebrewSystem, @unchecked Sendable {
     var changes: [Call] {
         calls.filter {
             switch $0 {
-            case .owners, .brewVersion, .packages: false
+            case .owners, .brewVersion, .packages, .packageVersion: false
             default: true
             }
         }
@@ -262,6 +263,12 @@ final class FakeHomebrewSystem: HomebrewSystem, @unchecked Sendable {
         record(.packages)
         try failIfAsked(.packages)
         return packagesOnMac
+    }
+
+    func packageVersion(_ short: String, type: Brew.PackageType) throws -> String? {
+        record(.packageVersion(short, type))
+        try failIfAsked(.packages)
+        return version(short, type: type)
     }
 
     /// Understands `install`, `upgrade` and `uninstall`, each with `--formula` or `--cask`.

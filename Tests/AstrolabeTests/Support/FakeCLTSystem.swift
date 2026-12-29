@@ -17,12 +17,15 @@ final class FakeCLTSystem: CommandLineToolsSystem, @unchecked Sendable {
         case removeTrigger
         case list
         case install(CLTVersion)
+        case selectionIsValid
         case ensureSelected
+        case removalState
+        case removeStandalone
     }
 
     /// The async calls a test can hold or fail.
     enum Step: Hashable, Sendable {
-        case installedVersion, list, install, ensureSelected
+        case installedVersion, list, install, selectionIsValid, ensureSelected, removalState, removeStandalone
     }
 
     struct FakeError: Error {}
@@ -36,11 +39,17 @@ final class FakeCLTSystem: CommandLineToolsSystem, @unchecked Sendable {
     private var failures: [Step: Int] = [:]
     private var held: Set<Step> = []
     private var installTakes = true
+    private var _validSelection: Bool
+    private var selectionTakes = true
+    private var safeTarget = true
+    private var removalTakes = true
+    private let directoryID = CLTDirectoryID(device: 1, inode: 123)
 
     /// A Mac with `installed` on it (receipt and files), and Apple offering `catalog`.
     init(installed: CLTVersion? = nil, catalog: [CLTVersion] = []) {
         receipt = installed
         hasGit = installed != nil
+        _validSelection = installed != nil
         _catalog = catalog
     }
 
@@ -62,6 +71,11 @@ final class FakeCLTSystem: CommandLineToolsSystem, @unchecked Sendable {
     }
 
     var triggerPlaced: Bool { lock.withLock { _triggerPlaced } }
+
+    var validSelection: Bool {
+        get { lock.withLock { _validSelection } }
+        set { lock.withLock { _validSelection = newValue } }
+    }
 
     // MARK: - Inspection
 
@@ -86,6 +100,9 @@ final class FakeCLTSystem: CommandLineToolsSystem, @unchecked Sendable {
 
     /// `install` returns without changing the Mac.
     func installDoesNotTake() { lock.withLock { installTakes = false } }
+    func selectionDoesNotTake() { lock.withLock { selectionTakes = false } }
+    func refuseRemoval() { lock.withLock { safeTarget = false } }
+    func removalDoesNotTake() { lock.withLock { removalTakes = false } }
 
     // MARK: - CommandLineToolsSystem
 
@@ -94,6 +111,34 @@ final class FakeCLTSystem: CommandLineToolsSystem, @unchecked Sendable {
         try await wait(.installedVersion)
         try failIfAsked(.installedVersion)
         return installed
+    }
+
+    func selectionIsValid() async throws -> Bool {
+        record(.selectionIsValid)
+        try await wait(.selectionIsValid)
+        try failIfAsked(.selectionIsValid)
+        return validSelection
+    }
+
+    func removalState() async throws -> CLTRemovalState {
+        record(.removalState)
+        try await wait(.removalState)
+        try failIfAsked(.removalState)
+        return try lock.withLock {
+            guard safeTarget else { throw CLTError.unsafeRemoval }
+            if !hasGit { return receipt == nil ? .absent : .staleReceipts }
+            guard receipt != nil else { throw CLTError.unsafeRemoval }
+            return .standalone(directoryID)
+        }
+    }
+
+    func removeStandalone(_ expected: CLTDirectoryID) throws {
+        record(.removeStandalone)
+        try failIfAsked(.removeStandalone)
+        try lock.withLock {
+            guard safeTarget, expected == directoryID else { throw CLTError.unsafeRemoval }
+            if removalTakes { hasGit = false }
+        }
     }
 
     func forgetStaleReceipts() async throws {
@@ -137,6 +182,10 @@ final class FakeCLTSystem: CommandLineToolsSystem, @unchecked Sendable {
     func ensureSelected() async throws {
         record(.ensureSelected)
         try await wait(.ensureSelected)
+        try failIfAsked(.ensureSelected)
+        lock.withLock {
+            if selectionTakes { _validSelection = true }
+        }
     }
 
     // MARK: - Private

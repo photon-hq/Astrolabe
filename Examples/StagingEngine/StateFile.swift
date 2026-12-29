@@ -2,13 +2,8 @@ import Astrolabe
 import Darwin
 import Foundation
 
-extension Facts {
-    /// The staging app's only fact: which files should exist under `StateFile.directory`, and
-    /// what they contain.
-    @FactEntry(schedule: .every(.seconds(1)), read: {
-        try StateFile.read(StateFile.path)                     // a throw means "couldn't read", never "nothing"
-    })
-    var stagingFiles: [String: String] = [:]                   // never acted on
+extension EnvironmentValues {
+    var stagingFiles: ResourceState<[String: String]> { self[StateFile.self] }
 }
 
 /// `/tmp/astrolabe-staging/state.json`: `{"<name>": "<contents>", …}`.
@@ -16,7 +11,8 @@ extension Facts {
 /// The daemon runs as root, so it only trusts the directory and the file when they are real,
 /// root-owned, and not writable by group or others, and it only accepts plain file names.
 /// Otherwise anyone could make root write files anywhere.
-enum StateFile {
+enum StateFile: Probe {
+    static let checkInterval: Duration = .seconds(1)
     static let directory = "/tmp/astrolabe-staging"
     static let path = "\(directory)/state.json"
 
@@ -27,28 +23,26 @@ enum StateFile {
         case untrusted(String)
     }
 
-    /// Throws when the file can't be read or trusted: the engine then keeps the last value, and
-    /// before the first one acts on nothing. Never returns `[:]` for "couldn't read": not
-    /// declaring a file removes it.
-    static func read(_ path: String) throws -> [String: String] {
+    static func read() throws -> [String: String] {
         try checkTrusted((path as NSString).deletingLastPathComponent, directory: true)
         try checkTrusted(path, directory: false)
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let files = try JSONDecoder().decode([String: String].self, from: data)
-        return files.filter { isPlainFileName($0.key) && $0.key != (path as NSString).lastPathComponent }
+        return files.filter { isPlainFileName($0.key) && $0.key.lowercased() != "state.json" }
     }
 
-    private static func checkTrusted(_ path: String, directory: Bool) throws {
+    static func checkTrusted(_ path: String, directory: Bool) throws {
         var info = stat()
         guard lstat(path, &info) == 0 else { throw ReadError.missing(path) }
-        let type = info.st_mode & S_IFMT
-        guard info.st_uid == 0,
-              type == (directory ? S_IFDIR : S_IFREG),
-              info.st_mode & (S_IWGRP | S_IWOTH) == 0
-        else { throw ReadError.untrusted(path) }
+        guard isTrusted(info, directory: directory) else { throw ReadError.untrusted(path) }
     }
 
-    private static func isPlainFileName(_ name: String) -> Bool {
+    static func isTrusted(_ info: stat, directory: Bool) -> Bool {
+        info.st_uid == 0 && info.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG)
+            && info.st_mode & (S_IWGRP | S_IWOTH) == 0
+    }
+
+    static func isPlainFileName(_ name: String) -> Bool {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
         return !name.isEmpty
             && !name.hasPrefix(".")

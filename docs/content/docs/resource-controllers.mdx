@@ -1,0 +1,299 @@
+---
+title: Resource controllers (Next)
+description: Declare a target, inspect the Mac, repair drift and publish typed observations to other components.
+---
+
+This guide is for the `next` branch, on macOS 15 or later with Swift 6.3 or later.
+The `Setup` and modifier guides describe v1.
+
+## Select resources with Swift
+
+Declare what to manage now, not a sequence of commands. Each resource has a stable
+`ResourceID` and one controller. `body` runs on the main actor against a single
+read-only snapshot. It does not run commands, read files or wait for another resource.
+
+```swift
+import Astrolabe
+
+@main
+struct Workstation: Astrolabe {
+    @Environment(\.commandLineTools) var tools
+    @Environment(\.homebrew) var homebrew
+    @Environment(\.brew) var packages
+    @Environment(\.pkg) var installers
+
+    var body: some Component {
+        CommandLineTools()
+        if tools.isReady {
+            Homebrew(owner: "ops")
+            if homebrew.isReady {
+                Brew("wget", version: .atLeast("1.21"))
+                if packages[.formula("wget")].isReady {
+                    Pkg(.gitHub("org/tool", tag: "v1.4.0"))
+                    if installers["org/tool"].isReady {
+                        Brew("htop")
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+Declare the producer **outside** its own readiness check. Reading a key does not
+declare it. An undeclared key starts with `condition == .unknown`, `status == nil`
+and `isReady == false`. Gate on readiness when the current target must be verified;
+gate on an observation when an intermediate state is useful. There is no global
+ordering between IDs. Siblings can run concurrently, subject to installer locks.
+
+### Pausing is not removal
+
+| Intent | Declaration | What happens |
+| --- | --- | --- |
+| Keep installed | `Brew("htop")` | Inspect, then install only on confirmed drift. |
+| Stop managing | Omit the declaration | Cancel pending work, clear readiness and keep the installation and recovery record. |
+| Keep absent | `Brew("htop").absent()` | Run the resource's idempotent removal and verify absence, including on future checks. |
+
+Use `.absent()` only for an explicit configuration choice:
+
+```swift
+struct DebugTools: Component {
+    let enabled: Bool
+
+    var body: some Component {
+        if enabled {
+            Brew("htop")
+        } else {
+            Brew("htop").absent()
+        }
+    }
+}
+```
+
+Do not put removal in the `else` of `if homebrew.isReady`. The first observation
+may still be loading, the check may have failed or the upstream target may be
+changing. None of these means "delete the package." If two branches use different
+IDs, switching branches does not uninstall the previous one.
+
+## Author a resource
+
+`@Resource` registers the concrete type for recovery. `kind` identifies its decoding
+schema, `id` identifies the instance, and `Equatable` compares desired configuration.
+Exclude observations, credentials and timing knobs from target equality. For a custom
+`==`, list `Equatable` explicitly on the type so Swift uses it through the protocol.
+Use computed timing properties rather than stored configuration fields.
+
+```swift
+import Astrolabe
+import Foundation
+
+@Resource
+struct TextFile {
+    static let kind = "example.text-file"
+    let url: URL
+    let contents: String
+    var id: ResourceID { ResourceID("text-file:\(url.path)") }
+    var checkInterval: Duration { .seconds(15) }
+    @Status var status: FileSample?
+
+    func satisfied() async throws -> Satisfaction {
+        do {
+            let current = try String(contentsOf: url, encoding: .utf8)
+            await $status.publish(.present(bytes: current.utf8.count))
+            return current == contents ? .satisfied : .drifted(reason: "Contents differ")
+        } catch CocoaError.fileReadNoSuchFile {
+            await $status.publish(.missing)
+            return .drifted(reason: "File missing")
+        }
+    }
+
+    func rollout() async throws -> Satisfaction {
+        try Task.checkCancellation()
+        try contents.write(to: url, atomically: true, encoding: .utf8)
+        return try await satisfied()
+    }
+}
+
+enum FileSample: Equatable, Sendable {
+    case missing
+    case present(bytes: Int)
+}
+```
+
+This example assumes a trusted, fixed file in a root-controlled directory. Do not
+accept arbitrary paths or secrets from input. See `Examples/StagingEngine` for path,
+ownership, mode and file-type checks. Only conform to `RemovableResource` when
+absence is well-defined and safe. `remove() async throws` must refuse uncertain
+ownership, tolerate an already absent target and verify the result before returning.
+
+Both `satisfied()` and `rollout()` return `Satisfaction`, without a status payload:
+
+| Decision | From `satisfied()` | From `rollout()` |
+| --- | --- | --- |
+| `.satisfied` | Mark ready without writing. | Mark ready without another engine check. |
+| `.drifted(reason:)` | A repair is needed and can run now. | Repair failed verification; apply the write failure policy. |
+| `.blocked(reason:)` | Wait for a prerequisite. | Stop writing and wait for a prerequisite. |
+| `throw` or timeout | Mark failed, clear status and retry reading. Never infer drift. | Mark failed and apply the write failure policy. |
+
+`satisfied()` is read-only. A successful command exit is not proof of convergence.
+Verify with fresh evidence before returning `.satisfied` from `rollout()`. If a tool
+already verified everything, use that result directly. Reasons should be short,
+stable and free of secrets; the engine never parses them.
+
+## Publish observations independently of readiness
+
+Declare at most one optional `@Status` property. Its type only needs `Equatable`
+and `Sendable`. It is not encoded in the recovery snapshot. If there is no business
+data, omit the property entirely. A resource can `await $status.publish(sample)`
+multiple times during a single call. Awaiting publication does not wait for consumers.
+
+```swift
+extension EnvironmentValues {
+    var banner: ResourceState<FileSample> {
+        self[TextFile.self, id: ResourceID("text-file:/etc/example-banner")]
+    }
+}
+```
+
+Read `@Environment(\.banner) var banner` in a component. `banner.status` is the
+latest accepted observation, `banner.condition` is the engine's verdict, and
+`banner.isReady` is true **only** for `.ready`. A service can publish that it is
+running while still connecting, so diagnostics can start before its dependents.
+Publishing "connected" does not itself grant readiness.
+
+| `ResourceCondition` | Meaning |
+| --- | --- |
+| `.unknown` | Not verified yet, or the target or observed value just changed. |
+| `.ready` | This target has been verified. A routine check does not clear readiness on entry. |
+| `.drifted(reason:)` | A mismatch was confirmed. A repair may be pending or backing off. |
+| `.blocked(reason:)` | A known prerequisite is missing. A newly ready resource can prompt a recheck. |
+| `.failed(message:)` | A read, write, timeout or recovery error prevented verification. |
+| `.paused` | No longer declared, conflicting or repeatedly switching. No removal follows. |
+| `.absent` | The explicit removal request has been verified. |
+
+Equal observations do not wake the tree. A changed observation invalidates an
+earlier `.ready` until the call confirms it again. Only the last sample from the
+current call survives its completion. No sample, failure, timeout, replacement,
+pause and verified absence all leave `status` empty. Late children, cancelled
+calls and rollback attempts cannot publish into a new target.
+
+## Read independent inputs
+
+Declare a `Probe` explicitly and read its typed state in the same environment.
+Probes have no rollout, removal or recovery record.
+
+```swift
+enum OwnerFile: Probe {
+    static let checkInterval: Duration = .seconds(5)
+
+    static func read() throws -> String {
+        try String(contentsOfFile: "/etc/astrolabe-homebrew-owner", encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+extension EnvironmentValues {
+    var owner: ResourceState<String> { self[OwnerFile.self] }
+}
+
+struct PackageManager: Component {
+    @Environment(\.owner) var owner
+
+    var body: some Component {
+        OwnerFile.self
+        if owner.isReady, let name = owner.status, !name.isEmpty {
+            Homebrew(owner: name)
+        }
+    }
+}
+```
+
+Throw on unreadable or malformed input. Do not return an empty inventory for a
+failed read. Only branches using this input need to pause.
+
+## Built-in evidence
+
+- `CommandLineTools()` checks the standalone tools, receipt version and active
+  developer path. `.latest` also refreshes the Apple catalog every six hours.
+  The software update trigger and path correction are write operations.
+  `CommandLineTools().absent()` removes only an identified standalone installation,
+  never Xcode. Unexpected contents, links or ambiguous receipts stop removal.
+- `Homebrew(owner:)` checks a single non-root owner, execution as that account and
+  PATH configuration. Repairs require working tools. There is no `.absent()` for
+  Homebrew itself.
+- `Brew` uses a shared formula/cask inventory and short names. A higher minimum
+  that is already satisfied does not upgrade. An unreadable inventory or
+  incomparable version is not permission to upgrade. An existing Homebrew
+  installation can be used without declaring `Homebrew`. Read
+  `brew[.formula("wget")]` or `brew[.cask("firefox")]`.
+- `Pkg` checks the concrete tag or URL, asset filter, trust policy, receipt stamps
+  and cleanup state. The key is the repository or URL source name. GitHub token
+  references are not part of installation identity. Use a public URL without
+  credentials, query or fragment for direct downloads. Signatures are required
+  unless `allowUntrusted` is set; a supplied SHA-256 is checked before installation.
+  `.latest` refreshes hourly, retries failed resolution after five minutes and
+  retains the last known tag. An unverified or receiptless installation blocks;
+  removal must never guess which files belong to it. Managed removal does not
+  execute uninstall scripts or remove per-user leftovers.
+
+## Scheduling and recovery
+
+Checks run on first declaration, resume, target change and expiry. The default
+interval is 60 seconds and must be positive. Equivalent declarations coalesce.
+Conflicting targets or presence intents pause just that ID. At most one call per
+ID runs at a time. A timeout revokes the call immediately but does not let a
+replacement overlap it. A task that ignores cancellation is reported after the
+grace period. Shutdown waits up to ten seconds.
+
+Write failures follow `static var retryPolicy`:
+
+- `.retry()` backs off, then checks the current target again. An absent target
+  retries `remove()` directly.
+- `.wait` stops writes until a different target, restart or successful external
+  repair. Present targets continue to be checked.
+- `.rollback()` rechecks the current target first. Only if it still drifts does the
+  controller check a different verified snapshot and, if necessary, repair it once.
+  Restoring the old target does not make the new one ready. No prior snapshot means
+  retry, not deletion. Failed removals never trigger an install.
+
+The default backoff doubles from 15 seconds to 30 minutes. Individual resources
+can override it. A blocked prerequisite is not a failed write. Check failures
+never cause rollback.
+
+## Inspect without applying
+
+On a test Mac, run `sudo .build/debug/BrewEngine run --dry-run` after building the
+examples. It runs inline until interrupted. Without `--dry-run` the default command
+installs or updates the daemon.
+
+Dry-run reports ready, drift and the proposed repair, blocked, failed, paused and
+explicit removal intent. It never calls `rollout()` or `remove()`, writes records
+or persistent caches, or creates a software update trigger. A check that would
+require a write reports that the result is unverified. Closed gates are not
+speculatively opened. Custom resources and probes must keep reads side-effect free.
+
+## Migrating from the previous Next engine
+
+1. Preserve old `kind` strings and ID strings, wrapping IDs in `ResourceID`. Keep
+   decoding old configuration fields. Replace `compute`, `@Monitor` and static
+   lifecycle methods with instance `satisfied()` and `rollout()` methods.
+2. Replace `@Fact` and `@FactEntry` with typed resource status or an explicit
+   `Probe`. Do not use a transient failed gate as an uninstall instruction.
+3. Audit every former implicit deletion. Express deliberate removals with
+   `.absent()` and verify the dry-run output before applying.
+4. Stop the old daemon and back up `/Library/Application Support/Astrolabe`,
+   including package markers, before upgrading. Never run both engines at once.
+
+`records.json` v2 separates verified configuration, managed ownership and pending
+write intent. The engine accepts v1 `kind`, `hash`, `snapshot` entries, saves a
+`records.json.v1-….bak` sibling before rewriting, and preserves unknown entries.
+An already satisfied check is not an ownership claim. Writes require a saved
+intent. A restart rechecks the current declaration instead of trusting disk
+readiness or replaying a pending removal. Invalid stores suspend writes;
+incompatible records block only the affected ID. Inspect ambiguous legacy package
+markers rather than deleting them or treating their receipts as version proof.
+
+To roll back, stop the new daemon, inspect changes made to the Mac, and restore the
+matching pre-upgrade records and package markers before starting the old binary.
+An older engine must not read v2 records. A backup restores bookkeeping, not
+installed software.

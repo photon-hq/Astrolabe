@@ -16,40 +16,35 @@ import Foundation
 /// echo ops | sudo tee /etc/astrolabe-homebrew-owner
 /// printf 'wget\ncask firefox\n' | sudo tee /etc/astrolabe-brew-packages.new >/dev/null
 /// sudo mv /etc/astrolabe-brew-packages.new /etc/astrolabe-brew-packages
-/// sudo .build/release/BrewEngine --dry-run   # rollout brew:formula:wget@…, once Homebrew is there
+/// sudo .build/release/BrewEngine --dry-run
 /// sudo .build/release/BrewEngine             # installs the daemon
 /// ```
 ///
-/// Write the list to a temp file and `mv` it into place: `sudo tee` truncates first, and a read
-/// in that instant would see an empty list and uninstall everything.
-///
-/// Add a line and the package installs. Remove it and it's uninstalled. Run
-/// `brew as-brew-user uninstall wget` and it's back within a minute.
 @main
 struct BrewApp: Astrolabe {
-    @Fact(\.homebrewOwner) var owner
-    @Fact(\.brewList) var packages
+    @Environment(\.commandLineTools) var tools
+    @Environment(\.homebrewOwner) var owner
+    @Environment(\.homebrew) var homebrew
+    @Environment(\.brewList) var packages
 
     var body: some Component {
+        OwnerFile.self
+        PackageFile.self
         CommandLineTools()
-        if let owner {
-            Homebrew(owner: owner)
-        }
-        for package in packages {
-            Brew(package.name, type: package.type, version: package.version)
+        if tools.isReady, owner.isReady, let name = owner.status, !name.isEmpty {
+            Homebrew(owner: name)
+            if homebrew.isReady, packages.isReady, let packages = packages.status {
+                for package in packages {
+                    Brew(package.name, type: package.type, version: package.version)
+                }
+            }
         }
     }
 }
 
-extension Facts {
-    /// The first line of `/etc/astrolabe-homebrew-owner`, or `nil` when it's missing or empty.
-    @FactEntry(schedule: .every(.seconds(5)), read: { OwnerFile.read() })
-    var homebrewOwner: String?
-
-    /// A missing file reads as `[]`: nothing declared. An unreadable file or an unparseable line
-    /// throws, so the engine keeps the last list rather than uninstalling everything.
-    @FactEntry(schedule: .every(.seconds(5)), read: { try PackageFile.read() })
-    var brewList: [ListedPackage] = []
+extension EnvironmentValues {
+    var homebrewOwner: ResourceState<String> { self[OwnerFile.self] }
+    var brewList: ResourceState<[ListedPackage]> { self[PackageFile.self] }
 }
 
 /// One line of `/etc/astrolabe-brew-packages`.
@@ -59,19 +54,19 @@ struct ListedPackage: Equatable, Sendable {
     let version: Brew.Version
 }
 
-enum OwnerFile {
+enum OwnerFile: Probe {
+    static let checkInterval: Duration = .seconds(5)
     static let path = "/etc/astrolabe-homebrew-owner"
 
-    /// Never throws: a missing file is a real reading, "no owner", not a failed one.
-    static func read() -> String? {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let owner = text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
-        return owner.isEmpty ? nil : owner
+    static func read() throws -> String {
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 }
 
 /// `[cask] <name> [>= <version>]` per line. Blank lines and `#` comments are skipped.
-enum PackageFile {
+enum PackageFile: Probe {
+    static let checkInterval: Duration = .seconds(5)
     static let path = "/etc/astrolabe-brew-packages"
 
     struct UnparseableLine: Error, CustomStringConvertible {
@@ -81,7 +76,6 @@ enum PackageFile {
     }
 
     static func read() throws -> [ListedPackage] {
-        guard FileManager.default.fileExists(atPath: path) else { return [] }
         let text = try String(contentsOfFile: path, encoding: .utf8)
         var packages: [ListedPackage] = []
         for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {

@@ -12,53 +12,45 @@ import Foundation
 /// }
 /// ```
 ///
-/// The id is the source's key: the repo, or the URL source's `name`. A new tag or URL keeps the
-/// id and moves the hash, so it upgrades in place: `installer` over the old version, then the
-/// receipts the new version no longer writes are uninstalled. `tag: .latest` follows the repo's
-/// newest release, checked hourly: until its first check lands, nothing is declared, unless
-/// it's already installed, which then stays as it is.
+/// Read `@Environment(\.pkg)` by repository or URL source name. A new tag or URL upgrades
+/// in place. A `.latest` check refreshes the concrete tag hourly, retaining the last known
+/// tag across restarts and GitHub outages.
 ///
-/// Nobody declares a receipt. Each rollout reads the package's receipt ids from the `.pkg`
-/// itself, keeps those `installer` wrote, and saves them in a marker under
-/// `/Library/Application Support/Astrolabe/pkg/`. A receipt that goes missing (`pkgutil
-/// --forget`) is installed again within a minute.
+/// Packages must be signed unless `allowUntrusted` is set. Only the token reference is
+/// persisted. The installer records the selected source, trust policy and receipts under
+/// `/Library/Application Support/Astrolabe/pkg/`. An unverifiable install is not ready.
 ///
-/// Dropping it from `body` uninstalls it, also after a restart: every file its receipts list
-/// that no other receipt claims, its launchd jobs booted out first, then its emptied
-/// directories, and the receipts. Uninstall scripts and per-user leftovers are not run or found.
-///
-/// Signed packages only, unless `allowUntrusted`. The token is read when it's used: only its
-/// file or variable name is in `records.json`.
+/// Omitting a package pauses management. Use `.absent()` to remove its managed receipts
+/// and the files they own exclusively. Uninstall scripts and per-user leftovers are not run
+/// or found.
 public struct Pkg: Component {
-    let source: PkgSource
-    let allowUntrusted: Bool
+    private let installation: PkgInstall
 
     public init(_ source: PkgSource, allowUntrusted: Bool = false) {
-        self.source = source
-        self.allowUntrusted = allowUntrusted
+        installation = PkgInstall(source: source, allowUntrusted: allowUntrusted)
     }
 
-    public var body: some Component {
-        if let source = resolved {
-            PkgInstall(source: source, allowUntrusted: allowUntrusted)
-        }
-    }
+    public var body: some Component { installation }
 
-    /// The source with `.latest` replaced by the tag it reads. Until that's known: `nil` on a Mac
-    /// without it, and `.latest` itself when a marker says it's installed, so a new query (a
-    /// pinned tag turned `.latest`, a filter or token changed) never uninstalls it. That rollout
-    /// fails until the tag lands, and the tag's hash then replaces it.
-    private var resolved: PkgSource? {
-        guard case .gitHub(let repo, let tag, let asset, let token) = source, case .latest(var options) = tag.kind else {
-            return source
-        }
-        options.asset = options.asset ?? asset
-        let query = LatestTagQuery(repo: repo, token: token, options: options)
-        guard let latest = Fact(\.pkgs[latest: query]).wrappedValue else {
-            return Fact(\.pkgs[marked: repo]).wrappedValue ? source : nil
-        }
-        return .gitHub(repo, tag: .named(latest), asset: asset, token: token)
+    public func absent() -> AbsentResource { installation.absent() }
+}
+
+extension EnvironmentValues {
+    public var pkg: PkgStates { PkgStates(values: self) }
+}
+
+public struct PkgStates: Sendable {
+    let values: EnvironmentValues
+
+    public subscript(_ key: String) -> ResourceState<PkgStatus> {
+        values[PkgInstall.self, id: PkgInstall.id(for: key)]
     }
+}
+
+public struct PkgStatus: Equatable, Sendable {
+    public let isInstalled: Bool
+    public let installedTag: String?
+    public let receipts: [String]
 }
 
 /// Where a `.pkg` comes from.
@@ -66,8 +58,8 @@ public enum PkgSource: Codable, Sendable, Hashable {
     /// The release of `repo` (`org/tool`) tagged `tag`, or its newest with `.latest`, and its
     /// first asset matching `asset`. A `token` reads private repos.
     case gitHub(_ repo: String, tag: GitHubTag, asset: GitHubAsset.Filter = .pkg, token: GitHubToken? = nil)
-    /// The `.pkg` at `url`. `name` keys it, since each version has its own URL. With `sha256`,
-    /// a download that doesn't match is never installed.
+    /// The `.pkg` at a public, credential-free URL. `name` keys it across URL changes.
+    /// With `sha256`, a download that doesn't match is never installed.
     case url(_ url: URL, name: String, sha256: String? = nil)
 
     enum GitHubCodingKeys: String, CodingKey { case _0 = "repo", tag, asset, token }
@@ -84,47 +76,69 @@ public enum PkgSource: Codable, Sendable, Hashable {
 
 /// Keeps one `.pkg` installed at the declared version. Declared by `Pkg`.
 @Resource
-struct PkgInstall {
+struct PkgInstall: RemovableResource, Equatable {
     static let kind = "astrolabe.pkg"
     let source: PkgSource
     let allowUntrusted: Bool
-    /// The marker is there and every receipt in it is on the Mac. A forgotten receipt (false)
-    /// reruns `rollout`, which installs it again.
-    @Monitor var installed: Bool?
+    @Status var status: PkgStatus?
 
     init(source: PkgSource, allowUntrusted: Bool) {
-        self.source = source
+        if case .url(let url, let name, let sha256) = source {
+            self.source = .url(url, name: name, sha256: sha256?.lowercased())
+        } else {
+            self.source = source
+        }
         self.allowUntrusted = allowUntrusted
-        _installed = Monitor(\.pkgs[installed: source.key])
     }
 
-    var id: String { "pkg:\(source.key)" }
+    static func id(for key: String) -> ResourceID { ResourceID("pkg:\(key)") }
+    var id: ResourceID { Self.id(for: source.key) }
 
-    /// Everything that picks the package, never the token: rotating it reinstalls nothing.
-    static func compute(_ pkg: Self) -> String {
-        switch pkg.source {
-        case .gitHub(let repo, let tag, let asset, _):
-            Hash.of(kind, "gitHub", repo, tag.hashDescription, asset.hashDescription, pkg.allowUntrusted)
+    static func == (lhs: PkgInstall, rhs: PkgInstall) -> Bool {
+        lhs.allowUntrusted == rhs.allowUntrusted && lhs.source.withoutToken == rhs.source.withoutToken
+    }
+
+    func satisfied() async throws -> Satisfaction {
+        let target = try await resolvedTarget()
+        return try await inspect(target)
+    }
+
+    func rollout() async throws -> Satisfaction {
+        let target = try await resolvedTarget()
+        try await PkgInstaller.install(target, token: source.token)
+        return try await inspect(target, fresh: true)
+    }
+
+    func remove() async throws {
+        try await PkgInstaller.uninstall(self)
+    }
+
+    private func inspect(_ target: PkgTarget, fresh: Bool = false) async throws -> Satisfaction {
+        let inspection = try await PkgInspection.read(target, fresh: fresh)
+        await $status.publish(inspection.status)
+        return inspection.verdict
+    }
+
+    func resolvedTarget(cachedOnly: Bool = false) async throws -> PkgTarget {
+        guard !source.key.isEmpty else { throw PkgError.invalidMarker }
+        let resolved: PkgTarget.Source
+        switch source {
+        case .gitHub(let repo, let tag, let asset, let token):
+            let concrete: String
+            switch tag.kind {
+            case .named(let name):
+                concrete = name
+            case .latest(var options):
+                options.asset = options.asset ?? asset
+                let query = LatestTagQuery(repo: repo, token: token, options: options)
+                concrete = try await PkgContext.current.latest.resolve(query, cachedOnly: cachedOnly)
+            }
+            resolved = .gitHub(repo: repo, tag: concrete, asset: asset)
         case .url(let url, let name, let sha256):
-            Hash.of(kind, "url", name, url.absoluteString, sha256?.lowercased(), pkg.allowUntrusted)
+            try source.validateURL()
+            resolved = .url(url: url, name: name, sha256: sha256?.lowercased())
         }
-    }
-
-    @concurrent static func rollout(_ pkg: Self) async throws {
-        let source = pkg.source
-        // Declared only to keep an installed package while its tag isn't known. Fails before the
-        // lock, so it never queues behind another package's install.
-        if case .gitHub(let repo, let tag, _, _) = source, case .latest = tag.kind {
-            throw PkgError.unresolvedTag(repo: repo)
-        }
-        try await PkgInstaller.install(key: source.key, hash: compute(pkg), allowUntrusted: pkg.allowUntrusted) { directory in
-            try await source.fetch(into: directory, PkgContext.current.system)
-        }
-    }
-
-    /// Uses only the key: the marker says what's installed.
-    @concurrent static func remove(_ pkg: Self) async throws {
-        try await PkgInstaller.uninstall(key: pkg.source.key)
+        return PkgTarget(source: resolved, allowUntrusted: allowUntrusted)
     }
 
     /// Failures are mostly network, a release without its asset yet, or a signature.
@@ -135,26 +149,56 @@ struct PkgInstall {
 }
 
 extension PkgSource {
-    /// Downloads the `.pkg` into `directory` and returns its path. Checks the URL source's
-    /// `sha256`. Resolves the token here, never earlier.
-    func fetch(into directory: URL, _ system: any PkgSystem) async throws -> URL {
-        let destination = directory.appendingPathComponent("package.pkg")
+    var withoutToken: Self {
+        guard case .gitHub(let repo, let tag, let asset, _) = self else { return self }
+        return .gitHub(repo, tag: tag, asset: asset)
+    }
+
+    var token: GitHubToken? {
+        if case .gitHub(_, _, _, let token) = self { token } else { nil }
+    }
+
+    func validateURL() throws {
+        guard case .url(let url, _, _) = self else { return }
+        guard url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
+            throw PkgError.credentialedURL
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        try validateURL()
+        var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .gitHub(let repo, let gitHubTag, let filter, let token):
-            // `Pkg.body` always resolves `.latest` first.
-            guard case .named(let tag) = gitHubTag.kind else { throw PkgError.unresolvedTag(repo: repo) }
+        case .gitHub(let repo, let tag, let asset, let token):
+            var fields = container.nestedContainer(keyedBy: GitHubCodingKeys.self, forKey: .gitHub)
+            try fields.encode(repo, forKey: ._0)
+            try fields.encode(tag, forKey: .tag)
+            try fields.encode(asset, forKey: .asset)
+            try fields.encodeIfPresent(token, forKey: .token)
+        case .url(let url, let name, let sha256):
+            var fields = container.nestedContainer(keyedBy: UrlCodingKeys.self, forKey: .url)
+            try fields.encode(url, forKey: ._0)
+            try fields.encode(name, forKey: .name)
+            try fields.encodeIfPresent(sha256, forKey: .sha256)
+        }
+    }
+}
+
+extension PkgTarget {
+    func fetch(into directory: URL, token: GitHubToken?, _ system: any PkgSystem) async throws -> URL {
+        let destination = directory.appendingPathComponent("package.pkg")
+        switch source {
+        case .gitHub(let repo, let tag, let filter):
             let token = try token?.resolve()
             let release = try await system.release(repo, tag: tag, token: token)
-            guard let asset = GitHubReleases.selectAsset(in: release, filter: filter) else {
+            guard release.tagName == tag, let asset = GitHubReleases.selectAsset(in: release, filter: filter) else {
                 throw PkgError.noMatchingAsset(repo: repo, tag: tag)
             }
-            print("[Astrolabe] pkg \(repo): downloading \(asset.name) from \(tag)")
             try await system.download(GitHubReleases.makeAssetDownloadRequest(asset: asset, token: token), to: destination)
         case .url(let url, let name, let sha256):
-            print("[Astrolabe] pkg \(name): downloading \(url.absoluteString)")
             try await system.download(URLRequest(url: url), to: destination)
             if let sha256 {
-                let actual = try Self.sha256(of: destination)
+                let actual = try PkgSource.sha256(of: destination)
                 guard actual == sha256.lowercased() else {
                     throw PkgError.checksumMismatch(name: name, expected: sha256.lowercased(), actual: actual)
                 }
@@ -162,7 +206,9 @@ extension PkgSource {
         }
         return destination
     }
+}
 
+extension PkgSource {
     /// The lowercase hex SHA-256 of the file, read in chunks.
     static func sha256(of file: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: file)
@@ -172,15 +218,5 @@ extension PkgSource {
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-extension GitHubTag {
-    /// What `PkgInstall.compute` hashes: a named tag is its string, as before `.latest` existed.
-    var hashDescription: String {
-        switch kind {
-        case .named(let tag): tag
-        case .latest: "latest"
-        }
     }
 }

@@ -3,6 +3,10 @@ title: Introduction
 description: A declarative macOS configuration framework that keeps a Mac in the state you describe.
 ---
 
+> **Building the `next` branch?** Start with [Resource controllers](./resource-controllers).
+> Next uses `Component`, `satisfied()` and `rollout()`. The `Setup` examples below
+> and the other guides on this site describe the v1 API on `main`.
+
 Astrolabe is a Swift package for declaring the desired state of a macOS machine.
 You describe packages, launchd jobs, system settings, Jamf settings, and custom
 steps in a Swift `body`; Astrolabe runs as a root LaunchDaemon and continuously

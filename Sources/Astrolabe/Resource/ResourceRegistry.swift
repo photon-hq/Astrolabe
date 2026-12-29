@@ -2,10 +2,11 @@
 /// restart.
 ///
 /// Filled at launch with every `@Resource` type linked into the binary, plus every type seen in
-/// a declaration. Two types claiming the same `kind` would make records ambiguous: at launch
-/// that's a fatal error, in a declaration the later type is refused.
+/// a declaration. Two types claiming the same `kind` would make records ambiguous.
 struct ResourceRegistry {
     private var types: [String: any Resource.Type] = [:]
+
+    init() {}
 
     /// Registers `types`, or reports the first `kind` claimed by two different types.
     init(_ types: [any Resource.Type]) throws(Conflict) {

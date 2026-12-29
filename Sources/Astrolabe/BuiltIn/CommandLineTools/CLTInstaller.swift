@@ -1,47 +1,34 @@
 import Semaphore
-import Synchronization
 
-/// The Mac Command Line Tools acts on, plus the state the facts and the resource share.
-///
-/// Task-local, so tests bind their own: the engine's run task, its fact loops and its operations
-/// all inherit it.
 final class CommandLineToolsContext: Sendable {
     @TaskLocal static var current = CommandLineToolsContext(system: SoftwareUpdateCLT())
 
     let system: any CommandLineToolsSystem
-    /// Serializes everything CLT does: both facts' reads and the whole of a rollout's install.
-    /// Homebrew's rollout waits on it too, through `CommandLineToolsReads.installed()`.
     let lock = AsyncSemaphore(value: 1)
-    /// An install holds the lock and has started changing the Mac. `ensure` then waits for it
-    /// rather than trusting a receipt that can show before all of CLT's files are there.
-    let installing = Mutex(false)
-    /// `latestAvailable`'s last catalog check. In memory: each launch starts over.
-    let catalog = Mutex(CatalogCheck())
 
     init(system: any CommandLineToolsSystem) {
         self.system = system
     }
 }
 
-/// Installs Command Line Tools through `softwareupdate`, headlessly.
 enum CLTInstaller {
-    /// Makes sure CLT is installed at `minimum` or newer; with `nil`, installs the newest Apple
-    /// offers if CLT is missing.
-    ///
-    /// Checks the Mac first, without the lock: when CLT is already there, it never waits on a
-    /// catalog listing. Everything that changes the Mac happens under the lock.
-    static func ensure(minimum: CLTVersion?) async throws {
+    static func refreshCatalog() async throws -> CLTCatalog {
+        let context = CommandLineToolsContext.current
+        return try await locked(context) {
+            let installed = try await context.system.installedVersion()
+            let products = try await withTrigger(context) { try await context.system.list() }
+            let latest = [installed, products.map(\.version).max()].compactMap { $0 }.max()
+            return CLTCatalog(latestAvailable: latest)
+        }
+    }
+
+    static func ensure(minimum: CLTVersion?) async throws -> CommandLineToolsStatus {
         let context = CommandLineToolsContext.current
         let system = context.system
-        // The flag is read after the version: a version read before an install started is whole.
-        if satisfies(try await system.installedVersion(), minimum), !context.installing.withLock({ $0 }) {
-            try await system.ensureSelected()
-            return
-        }
-        try await locked(context) {
-            if !satisfies(try await system.installedVersion(), minimum) {
-                context.installing.withLock { $0 = true }
-                defer { context.installing.withLock { $0 = false } }
+        return try await locked(context) {
+            var observed = try await CommandLineToolsReads.read(system)
+            if !satisfies(observed.installed, minimum) {
+                try Task.checkCancellation()
                 try await system.forgetStaleReceipts()
                 let picked = try await withTrigger(context) {
                     let offered = try await system.list()
@@ -53,45 +40,71 @@ enum CLTInstaller {
                     try await system.install(product)
                     return product
                 }
-                let expected = minimum ?? picked.version
-                let installed = try await system.installedVersion()
-                guard satisfies(installed, expected) else {
-                    throw CLTError.didNotTake(expected: expected, installed: installed)
+                observed = try await CommandLineToolsReads.read(system)
+                guard satisfies(observed.installed, minimum ?? picked.version) else {
+                    throw CLTError.didNotTake(expected: minimum ?? picked.version, installed: observed.installed)
                 }
             }
-            try await system.ensureSelected()
+            if !observed.developerPathIsValid {
+                try Task.checkCancellation()
+                try await system.ensureSelected()
+                observed = try await CommandLineToolsReads.read(system)
+            }
+            return observed
         }
     }
 
-    /// Runs `body` holding the context's lock. Waiting is cancellable.
+    static func remove() async throws {
+        let context = CommandLineToolsContext.current
+        let system = context.system
+        try await locked(context) {
+            var state = try await system.removalState()
+            if case .standalone(let expected) = state {
+                try Task.checkCancellation()
+                try system.removeStandalone(expected)
+                state = try await system.removalState()
+            }
+            guard state != .absent else { return }
+            guard state == .staleReceipts else { throw CLTError.didNotRemove }
+            try Task.checkCancellation()
+            try await system.forgetStaleReceipts()
+            guard try await system.removalState() == .absent else { throw CLTError.didNotRemove }
+        }
+    }
+
     static func locked<T>(_ context: CommandLineToolsContext, _ body: () async throws -> T) async throws -> T {
         try await context.lock.waitUnlessCancelled()
         defer { context.lock.signal() }
+        try Task.checkCancellation()
         return try await body()
     }
 
-    /// Runs `body` with the trigger file in place. `softwareupdate` lists and installs CLT only
-    /// while it exists, and a leftover file shows CLT in System Settings. Call while `locked`.
-    static func withTrigger<T>(_ context: CommandLineToolsContext, _ body: () async throws -> T) async throws -> T {
+    private static func withTrigger<T>(_ context: CommandLineToolsContext, _ body: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
         try context.system.placeTrigger()
-        defer { context.system.removeTrigger() }
-        return try await body()
+        let result: T
+        do {
+            result = try await body()
+        } catch {
+            try context.system.removeTrigger()
+            throw error
+        }
+        try context.system.removeTrigger()
+        return result
     }
 
-    /// `installed` is there, and at `minimum` or newer when there is one.
-    static func satisfies(_ installed: CLTVersion?, _ minimum: CLTVersion?) -> Bool {
+    private static func satisfies(_ installed: CLTVersion?, _ minimum: CLTVersion?) -> Bool {
         guard let installed else { return false }
         return minimum.map { installed >= $0 } ?? true
     }
 }
 
-enum CLTError: Error, Sendable, CustomStringConvertible {
-    /// The catalog offers no CLT at `minimum` or newer. Often: offline, or an MDM deferral.
+enum CLTError: ResourceFailure, Sendable, CustomStringConvertible {
     case notOffered(minimum: CLTVersion?, offered: [CLTVersion])
-    /// `softwareupdate` succeeded but the receipt or `usr/bin/git` doesn't show it.
     case didNotTake(expected: CLTVersion, installed: CLTVersion?)
-    /// `pkgutil --pkg-info` succeeded without a version line Astrolabe can read.
-    case unreadableReceipt(output: String)
+    case unreadableReceipt
+    case unsafeRemoval
+    case didNotRemove
 
     var description: String {
         switch self {
@@ -100,8 +113,12 @@ enum CLTError: Error, Sendable, CustomStringConvertible {
                 + (offered.isEmpty ? "" : " (offered: \(offered.map(\.description).joined(separator: ", ")))")
         case .didNotTake(let expected, let installed):
             "softwareupdate installed Command Line Tools, but the Mac shows \(installed?.description ?? "none"), not \(expected) or newer"
-        case .unreadableReceipt(let output):
-            "can't read the Command Line Tools receipt: \(output)"
+        case .unreadableReceipt:
+            "Cannot read the Command Line Tools receipt"
+        case .unsafeRemoval:
+            "Cannot safely identify the standalone Command Line Tools package"
+        case .didNotRemove:
+            "Standalone Command Line Tools files or receipts remain"
         }
     }
 }

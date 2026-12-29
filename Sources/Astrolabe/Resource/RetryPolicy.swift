@@ -8,15 +8,10 @@ public enum RetryPolicy: Sendable, Equatable {
     /// latest version.
     case retry(Backoff = .standard)
 
-    /// Restore the last successful snapshot now, then retry the declared target after backoff.
-    /// With no successful snapshot on record, the failed snapshot is removed instead.
-    ///
-    /// Fits when an older snapshot can be applied again — a package whose old version can be
-    /// downloaded again. On a first rollout this removes what failed, which can undo something
-    /// that existed before Astrolabe managed it; pick it only where that's safe.
+    /// Restore a different, previously verified target if available, then retry after backoff.
     case rollback(Backoff = .standard)
 
-    /// Leave the Mac as is and don't retry until the declared hash changes or the agent restarts.
+    /// Suspend writes until recovery, a new target, or a restart.
     case wait
 
     /// The backoff between attempts, or `nil` for `.wait`.

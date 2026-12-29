@@ -5,7 +5,6 @@ import Testing
 
 /// Every macro in the plugin, by attribute name. `@Resource`'s extension role adds `Resource`.
 private let macros = [
-    "FactEntry": MacroSpec(type: FactEntryMacro.self),
     "Resource": MacroSpec(type: ResourceMacro.self, conformances: ["Resource"]),
 ]
 

@@ -7,11 +7,10 @@ import Foundation
 ///
 /// ```sh
 /// echo ops | sudo tee /etc/astrolabe-homebrew-owner
-/// sudo .build/release/HomebrewEngine --dry-run   # rollout commandLineTools@…; no homebrew until CLT is there
+/// sudo .build/release/HomebrewEngine --dry-run
 /// sudo .build/release/HomebrewEngine             # installs the daemon
 /// ```
 ///
-/// CLT installs first; within about a minute of it landing, Homebrew does, owned by the owner.
 /// Write another account to the file and the prefix is re-owned, with nothing downloaded. Empty
 /// the file and Homebrew is no longer declared, which leaves it in place.
 ///
@@ -19,29 +18,28 @@ import Foundation
 /// sees the environment of the `sudo` that installed it.
 @main
 struct HomebrewApp: Astrolabe {
-    @Fact(\.homebrewOwner) var owner
+    @Environment(\.commandLineTools) var tools
+    @Environment(\.homebrewOwner) var owner
 
     var body: some Component {
+        OwnerFile.self
         CommandLineTools()
-        if let owner {
-            Homebrew(owner: owner)
+        if tools.isReady, owner.isReady, let name = owner.status, !name.isEmpty {
+            Homebrew(owner: name)
         }
     }
 }
 
-extension Facts {
-    /// The first line of `/etc/astrolabe-homebrew-owner`, or `nil` when it's missing or empty.
-    @FactEntry(schedule: .every(.seconds(5)), read: { OwnerFile.read() })
-    var homebrewOwner: String?
+extension EnvironmentValues {
+    var homebrewOwner: ResourceState<String> { self[OwnerFile.self] }
 }
 
-enum OwnerFile {
+enum OwnerFile: Probe {
+    static let checkInterval: Duration = .seconds(5)
     static let path = "/etc/astrolabe-homebrew-owner"
 
-    /// Never throws: a missing file is a real reading, "no owner", not a failed one.
-    static func read() -> String? {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let owner = text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
-        return owner.isEmpty ? nil : owner
+    static func read() throws -> String {
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 }

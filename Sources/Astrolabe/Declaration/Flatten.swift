@@ -65,3 +65,9 @@ extension ResourceLeaf: _Flattenable {
         resources.append(AnyResource(resource))
     }
 }
+
+extension AbsentResource: _Flattenable {
+    func _flatten(into resources: inout [AnyResource]) {
+        resources.append(AnyResource(resource, presence: .absent))
+    }
+}

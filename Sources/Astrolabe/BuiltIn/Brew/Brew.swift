@@ -13,8 +13,8 @@
 /// Waits until Homebrew is on the Mac. Declare `Homebrew(owner:)` so it gets installed and kept
 /// owned by one account; without it, `Brew` runs as whoever owns an existing Homebrew. Every
 /// `brew` runs as that owner, one at a time. A hand-run `brew uninstall` is undone within a
-/// minute. Dropping it from `body` uninstalls it. Changing `version` or tap-qualifying `name`
-/// never does. Use canonical names (`python@3.13`, not the alias `python3`).
+/// minute. Dropping it from `body` pauses management; use `Brew("wget").absent()` to uninstall.
+/// Use canonical names (`python@3.13`, not the alias `python3`).
 public struct Brew: Component {
     public enum PackageType: String, Sendable, Hashable, Codable {
         case formula
@@ -34,25 +34,20 @@ public struct Brew: Component {
     let name: String
     let type: PackageType
     let version: Version
-    @Fact(\.homebrew.isInstalled) private var homebrewInstalled
-    @Fact private var onMac: Bool
 
     public init(_ name: String, type: PackageType = .formula, version: Version = .installed) {
         self.name = name
         self.type = type
         self.version = version
-        _onMac = Fact(\.homebrew[has: name, type])
     }
 
-    public var body: some Component {
-        // Gated on `isInstalled`, never on one owner: mixed owners would hide every package,
-        // and a hidden package is uninstalled. `isInstalled` goes false when `bin/brew` is gone,
-        // which can leave the Cellar behind: a package still in it stays declared, so a
-        // Homebrew repair never lets the removal it would queue uninstall it after.
-        if homebrewInstalled || onMac {
-            BrewPackage(name: name, type: type, minimum: version.minimum)
-        }
+    private var package: BrewPackage {
+        BrewPackage(name: name, type: type, minimum: version.minimum)
     }
+
+    public var body: some Component { package }
+
+    public func absent() -> AbsentResource { package.absent() }
 }
 
 extension Brew.Version {
@@ -67,39 +62,41 @@ extension Brew.Version {
 
 /// Keeps one formula or cask installed and at `minimum` or above. Declared by `Brew`.
 @Resource
-struct BrewPackage {
+struct BrewPackage: RemovableResource {
     static let kind = "astrolabe.brew"
     /// As declared, maybe tap-qualified (`cloudflare/cloudflare/cloudflared`). `brew install` gets it.
     let name: String
     let type: Brew.PackageType
     /// `.atLeast`'s floor, or `nil` for any installed version.
     let minimum: String?
-    /// Installed and at or above `minimum`. A hand-run `brew uninstall` or a downgrade (false)
-    /// reruns `rollout`. An upgrade made outside Astrolabe changes nothing.
-    @Monitor var satisfied: Bool?
+    @Status var status: BrewStatus?
 
-    init(name: String, type: Brew.PackageType, minimum: String?) {
-        self.name = name
-        self.type = type
-        self.minimum = minimum
-        _satisfied = Monitor(\.homebrew[satisfies: name, type, minimum])
+    static func id(_ name: String, type: Brew.PackageType) -> ResourceID {
+        ResourceID("brew:\(type.rawValue):\(BrewName.short(name))")
     }
 
-    /// The short name: tap-qualifying a name rolls out the same id rather than installing one
-    /// keg and uninstalling the same keg, with no order between the two.
-    var id: String { "brew:\(type.rawValue):\(BrewName.short(name))" }
+    var id: ResourceID { Self.id(name, type: type) }
 
-    static func compute(_ package: Self) -> String {
-        Hash.of(kind, package.name, package.type.rawValue, package.minimum)
+    @concurrent func satisfied() async throws -> Satisfaction {
+        try BrewName.validate(name)
+        let packages = try await HomebrewReads.packages()
+        let observation = BrewStatus(version: packages.version(of: name, type: type))
+        await $status.publish(observation)
+        let result = try observation.verdict(minimum: minimum)
+        guard case .drifted = result else { return result }
+        let owners = try await HomebrewReads.owners()
+        guard BrewInstaller.owner(owners) != nil else { return .blocked(reason: BrewInstaller.blocker(owners)) }
+        return result
     }
 
-    @concurrent static func rollout(_ package: Self) async throws {
-        try await BrewInstaller.ensure(package.name, type: package.type, minimum: package.minimum)
+    @concurrent func rollout() async throws -> Satisfaction {
+        let (observation, result) = try await BrewInstaller.ensure(name, type: type, minimum: minimum)
+        await $status.publish(observation)
+        return result
     }
 
-    /// Uninstalls, as v1 did. Uses only what the id is built from. Not there: a no-op.
-    @concurrent static func remove(_ package: Self) async throws {
-        try await BrewInstaller.uninstall(package.name, type: package.type)
+    @concurrent func remove() async throws {
+        try await BrewInstaller.uninstall(name, type: type)
     }
 
     /// Failures are mostly network, Homebrew missing or mid re-own (fixed within a minute), or

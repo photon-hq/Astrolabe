@@ -12,7 +12,7 @@ struct RunEngine<App: Astrolabe>: AsyncParsableCommand {
         )
     }
 
-    @Flag(help: "Run inline and print the diff each pass. Never acts, never writes records.")
+    @Flag(help: "Check resources inline and report readiness, drift and unverified removals. Never repair, remove or persist changes.")
     var dryRun = false
 
     mutating func run() async throws {
@@ -30,7 +30,7 @@ struct RunEngine<App: Astrolabe>: AsyncParsableCommand {
     /// Runs the engine until SIGTERM or SIGINT, then exits.
     @MainActor
     private static func runEngine(mode: EngineMode) async -> Never {
-        let telemetry = App.telemetry
+        let telemetry: any AstrolabeTelemetry = mode == .dryRun ? NoopAstrolabeTelemetry() : App.telemetry
         let engine = Engine(
             app: App(),
             resourceTypes: ResourceRecords.linkedTypes(),
@@ -40,7 +40,6 @@ struct RunEngine<App: Astrolabe>: AsyncParsableCommand {
         )
         let run = Task { await engine.run() }
         await Signals.awaitTermination()
-        // The engine cancels everything in flight and waits for it before returning.
         run.cancel()
         await run.value
         telemetry.shutdown()

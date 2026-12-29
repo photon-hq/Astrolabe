@@ -1,6 +1,7 @@
 {
   "pages": [
     "index",
+    "resource-controllers",
     "getting-started",
     "core-concepts",
     "declarations",

@@ -6,13 +6,20 @@ extension InstallScriptHomebrew {
         try BrewScan.packages(prefix: Self.prefix)
     }
 
+    func packageVersion(_ short: String, type: Brew.PackageType) throws -> String? {
+        try BrewScan.version(of: short, type: type, prefix: Self.prefix)
+    }
+
     func brew(_ arguments: [String], as user: String) async throws {
         guard let context = UserContext(username: user)?.prependingPath("\(Self.prefix)/bin") else {
             throw HomebrewError.unknownOwner(user)
         }
-        print("[Astrolabe] brew \(arguments.joined(separator: " ")) as \(user)")
-        try await ProcessRunner.stream(Self.brew, arguments: arguments, as: context, timeout: ProcessRunner.Timeout.install) { line in
-            print("[Astrolabe] brew: \(line)")
+        guard context.uid != 0 else { throw HomebrewError.ownerIsRoot(user) }
+        do {
+            try await ProcessRunner.stream(Self.brew, arguments: arguments, as: context, timeout: ProcessRunner.Timeout.install)
+        } catch {
+            try Task.checkCancellation()
+            throw BrewError.commandFailed
         }
     }
 }
@@ -30,29 +37,26 @@ enum BrewScan {
     /// not there. Any other error throws, so a hiccup never reads as "nothing installed".
     static func packages(prefix: String) throws -> BrewPackages {
         var packages = BrewPackages()
-        for (name, kegs) in try installed(in: "\(prefix)/Cellar") {
-            packages.formulae[name] = try linked(kegs, at: "\(prefix)/opt/\(name)") ?? current(kegs)
+        for name in try names(in: "\(prefix)/Cellar") ?? [] where !name.hasPrefix(".") {
+            packages.formulae[name] = try version(of: name, type: .formula, prefix: prefix)
         }
-        for (name, kegs) in try installed(in: "\(prefix)/Caskroom") {
-            packages.casks[name] = current(kegs)
+        for name in try names(in: "\(prefix)/Caskroom") ?? [] where !name.hasPrefix(".") {
+            packages.casks[name] = try version(of: name, type: .cask, prefix: prefix)
         }
         return packages
     }
 
-    /// Each package in `root` with its non-empty version directories. Packages with none are
-    /// left out.
-    private static func installed(in root: String) throws -> [String: [String]] {
-        var packages: [String: [String]] = [:]
-        for name in try names(in: root) ?? [] where !name.hasPrefix(".") {
-            var kegs: [String] = []
-            for version in try names(in: "\(root)/\(name)") ?? [] where !version.hasPrefix(".") {
-                if let contents = try names(in: "\(root)/\(name)/\(version)"), !contents.isEmpty {
-                    kegs.append(version)
-                }
+    static func version(of name: String, type: Brew.PackageType, prefix: String) throws -> String? {
+        let root = type == .formula ? "\(prefix)/Cellar" : "\(prefix)/Caskroom"
+        var kegs: [String] = []
+        for version in try names(in: "\(root)/\(name)") ?? [] where !version.hasPrefix(".") {
+            if let contents = try names(in: "\(root)/\(name)/\(version)"), !contents.isEmpty {
+                kegs.append(version)
             }
-            if !kegs.isEmpty { packages[name] = kegs }
         }
-        return packages
+        guard !kegs.isEmpty else { return nil }
+        if type == .formula, let linked = try linked(kegs, at: "\(prefix)/opt/\(name)") { return linked }
+        return current(kegs)
     }
 
     /// The keg `link` points at (`opt/<name>`, what `brew` runs), when it's one of `kegs`.

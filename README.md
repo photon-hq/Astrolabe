@@ -1,93 +1,77 @@
 # Astrolabe
 
-> **This is the `next` branch: the v2 engine (ENG-3688, ENG-3699).** Facts read from the Mac
-> are the only thing that drives it. A fact is a `FactKey` with a `read()`, given a key path in
-> an `extension Facts` and read in `body` with `@Fact(\.x)` — like SwiftUI's `EnvironmentKey`,
-> `EnvironmentValues`, and `@Environment`. `@FactEntry` declares both in one place, like
-> `@Entry`, and is the usual way (ENG-3705); write the `FactKey` by hand when code needs to name
-> it, keys share a `read()`, or the key keeps state of its own. Each pass evaluates `body`,
-> turns it into a declaration of `id@hash` resources, and makes the Mac match; `records.json`
-> keeps the last successful snapshot per id. A pass that reads a fact before its first read has
-> landed acts on nothing, so nothing is removed or rolled out on a default. The foundation ships
-> `Component`, `Resource`, `@Fact`, the engine, and the records. See `Examples/StagingEngine` for
-> a complete app, and run `sudo <binary> --dry-run` to print the diff without acting.
->
-> Built in so far (ENG-3739): `CommandLineTools()` installs the Xcode Command Line Tools through
-> `softwareupdate` when they're missing, headlessly, and never updates them.
-> `CommandLineTools(version: .latest)` also keeps them at the newest Apple offers this macOS:
-> it checks the catalog every 6 hours, but never on the first read after launch. Neither
-> downgrades or uninstalls. Two facts sit under `\.commandLineTools`: `installed`, the version on
-> the Mac, and `latestAvailable`, the newest Apple offers or the installed version when that's
-> newer. Hash `installed` into a resource that must redo work after a CLT update. It reads `nil`
-> whenever CLT is missing, such as after someone deletes it, and anything declared behind
-> `if installed != nil` is then removed: gate only resources whose `remove` does nothing.
->
-> `@Monitor` (ENG-3751) sits next to `@Fact`: it reads a fact into a resource when `body` builds
-> it, and when that value changes the engine reruns `rollout` toward the same hash, without
-> cancelling one in flight. `CommandLineTools` monitors `\.commandLineTools.isInstalled`, so a
-> deleted CLT is installed again, while an update made outside Astrolabe starts nothing. Under
-> `.latest`, that update still moves the declared `minimum`, as it always has: one rollout that
-> does nothing.
->
-> `Homebrew(owner: "ops")` (ENG-3749) keeps Homebrew at `/opt/homebrew`, owned by one account,
-> and installs it headlessly with Homebrew's own `install.sh`. `owner` is that account's short
-> name (what `whoami` prints), never root, and there's one per Mac: every `brew` runs as it.
-> `install.sh` refuses root and needs `sudo` only to create the prefix in root's `/opt`, so the
-> daemon creates it and gives it to `owner`, then runs the script as `owner` with
-> `NONINTERACTIVE=1`: no password, even at the login window. Declare `CommandLineTools()` too:
-> Homebrew never installs CLT, and without it waits silently (the dry run shows no `homebrew`
-> id). People run `brew` by hand as the owner, with `brew as-brew-user <cmd>`. Through
-> `@Monitor(\.homebrew.owners)`, anything another account creates in the prefix is `chown`ed back
-> within a minute, with nothing downloaded, and a deleted Homebrew is installed again. Two facts
-> sit under `\.homebrew`: `owners`, every account that owns part of it, and `isInstalled`.
-> Apple silicon only, as Homebrew is on macOS. Dropping it from `body` never uninstalls.
->
-> `Brew("wget")` (ENG-3738) keeps a formula installed, and `Brew("firefox", type: .cask)` a
-> cask. `Brew("tailscale", version: .atLeast("1.102.0"))` also runs `brew upgrade` while the
-> installed version is below the floor; Homebrew installs its latest, and changing `version`
-> never uninstalls. The id is `brew:<type>:<short name>`, so tap-qualifying a name
-> (`cloudflare/cloudflare/cloudflared`) keeps the id: nothing is uninstalled, and the rollout
-> finds it installed. Dropping a `Brew` from `body` uninstalls it, also after a restart, from
-> `records.json`. Every `brew` runs as Homebrew's one owner, one at a time, under the lock
-> `Homebrew` holds for `install.sh` and a re-own. A third fact, `\.homebrew.packages`, scans the
-> Cellar and Caskroom every minute without running `brew`, and each `Brew` monitors whether it's
-> satisfied, so a hand-run `brew uninstall`, or a downgrade below the floor, is undone within a
-> minute. `Brew` waits on `\.homebrew.isInstalled`, never on one owner: when another admin runs
-> `brew install`, mixed owners would hide every package, and a hidden package is uninstalled.
-> Declare `Homebrew(owner:)` too. Without it, `Brew` waits silently on a clean Mac, and on a Mac
-> that has Homebrew it runs as the owner, failing and retrying while the owners are mixed. Read
-> `\.homebrew.packages` in your own components with `@Fact`, e.g. to declare something only once
-> a binary is installed. Use canonical names (`python@3.13`, not the alias `python3`): an alias
-> never reads as installed, so it fails with `didNotInstall` forever. See `Examples/BrewEngine`.
->
-> `Pkg(.gitHub("org/tool", tag: "v1.4.0"))` (ENG-3737) keeps a `.pkg` installed from a GitHub
-> release, and `Pkg(.url(url, name: "x", sha256: "…"))` from a URL. `asset:` picks the release
-> asset (`.pkg`, the first ending in `.pkg`, by default; `.filename` or `.regex` otherwise), and
-> `token: .file("/etc/astrolabe/github-token")` (or `.environment`) reads a private repo. Only the
-> token's path is in `records.json`, and it's left out of the hash, so rotating it reinstalls
-> nothing. The id is `pkg:<repo>`, or `pkg:<name>` for a URL, so a new tag or URL upgrades in
-> place: `installer` over the old version, then any receipt the new one no longer writes is
-> uninstalled. Nobody declares a receipt id: each rollout reads them from the `.pkg`'s
-> `PackageInfo`s, keeps the ones `installer` wrote, and saves them in a marker under
-> `/Library/Application Support/Astrolabe/pkg/`. Packages must be signed unless
-> `allowUntrusted: true`. One `installer` runs at a time. A fact, `\.pkgs.installed`, reads the
-> markers and `/var/db/receipts` every minute without a subprocess, and each `Pkg` monitors its
-> own key, so a `pkgutil --forget` is reinstalled within a minute. Dropping a `Pkg` from `body`
-> uninstalls it, also after a restart: its launchd jobs are booted out, then every file its
-> receipts list that no other receipt claims is deleted, its emptied directories are pruned
-> (never `/usr/local`, `/Applications`, `/Library` and the like), and the receipts forgotten.
-> Uninstall scripts and per-user leftovers (`~/Library/Preferences`, `Caches`) are not run or
-> found. `tag: .latest` follows the newest release that has the asset (no drafts or
-> prereleases); `.latest(prereleases:matching:asset:order:)` filters with a tag regex (`^v2\.`
-> pins a major line) and ranks by `.published` or `.version`. `Pkg`'s `body` resolves it to a
-> concrete tag through one fact, `\.pkgs.latestTags`, so a new release moves the hash and
-> upgrades in place. The fact runs every minute but asks GitHub only for tags over an hour old,
-> and waits 5 minutes after a failure. Tags are saved beside the markers, so after a restart a
-> GitHub outage keeps the last tag and never uninstalls. Until a `.latest` is first resolved,
-> nothing is declared for it. `GitHubReleases.latestTag` is public for your own facts too.
-> See `Examples/PkgEngine`.
->
-> Everything below documents v1, which stays on `main`.
+**Next (v2) · macOS 15+, Swift 6.3+.** This branch uses a resource controller per stable ID.
+See [Resource controllers](docs/content/docs/resource-controllers.mdx) for authoring,
+recovery and migration. The [v1 reference](#v1-reference) below describes `main`, not this branch.
+
+```swift
+import Astrolabe
+
+@main
+struct Workstation: Astrolabe {
+    @Environment(\.commandLineTools) var tools
+    @Environment(\.homebrew) var homebrew
+    @Environment(\.brew) var packages
+
+    var body: some Component {
+        CommandLineTools()
+        if tools.isReady {
+            Homebrew(owner: "ops")
+            if homebrew.isReady {
+                Brew("wget", version: .atLeast("1.21"))
+                if packages[.formula("wget")].isReady {
+                    Brew("htop")
+                }
+            }
+        }
+    }
+}
+```
+
+`body` only selects what to manage. It reads a consistent snapshot; resource methods
+and explicitly declared `Probe` types do the I/O. Checks run at launch, on target
+changes and at each resource’s `checkInterval` (default 60 seconds). Only a
+`.drifted(reason:)` decision from `satisfied()` starts a repair. Raising the minimum
+from 1.0 to 1.1 when 1.2 is installed does not run an upgrade. Deleting the package
+by hand is enough to trigger repair at the next check.
+
+| Declaration | Effect |
+| --- | --- |
+| `Brew("wget")` | Verify presence, repair only if necessary. |
+| No declaration, including a closed readiness gate | Pause. Do not uninstall. |
+| `Brew("wget").absent()` | Explicitly remove and verify absence. |
+
+`CommandLineTools().absent()` targets the standalone package, not Xcode.
+`Pkg(...).absent()` removes managed files and receipts only when ownership is known.
+`Homebrew` deliberately has no removal modifier. Never derive a removal from
+`!isReady`: a read failure or cold start is not evidence that something should be deleted.
+
+### Build and inspect Next
+
+```sh
+swift build --force-resolved-versions
+swift test
+```
+
+With a Command Line Tools installation whose SwiftPM helper cannot locate
+`StorageClientWriter`, run `Tests/run.sh`. It builds and runs both test bundles with the
+helper’s executable path anchored in the build products directory. `Tests/Legacy/run.sh`
+separately replays the original suites against their pinned pre-controller sources.
+
+The example executables require root. On a test Mac, `sudo .build/debug/BrewEngine run --dry-run`
+reports what can be verified and what would change until interrupted. It does not install the
+daemon. Running without `--dry-run` **installs or updates a LaunchDaemon**. Read the input
+formats and safety constraints in [BrewEngine](Examples/BrewEngine/BrewApp.swift),
+[HomebrewEngine](Examples/HomebrewEngine/HomebrewApp.swift),
+[PkgEngine](Examples/PkgEngine/PkgApp.swift) and
+[StagingEngine](Examples/StagingEngine/StagingApp.swift) first.
+
+The first rewrite of a v1 records file saves a sibling backup. Do not start an old
+binary against v2 records. See [migration and rollback](docs/content/docs/resource-controllers.mdx#migrating-from-the-previous-next-engine).
+
+## V1 reference
+
+The remainder of this README covers the original API on `main`.
 
 A declarative macOS configuration framework. Describe the desired state of a machine -- packages, services, system settings -- and Astrolabe continuously converges reality to match.
 
