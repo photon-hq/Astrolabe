@@ -19,27 +19,29 @@ import Foundation
 @main
 struct HomebrewApp: Astrolabe {
     @Environment(\.commandLineTools) var tools
-    @Environment(\.homebrewOwner) var owner
+    @Environment(\.ownerFile) var ownerFile
 
     var body: some Component {
-        OwnerFile.self
+        OwnerFile()
         CommandLineTools()
-        if tools.isReady, owner.isReady, let name = owner.status, !name.isEmpty {
-            Homebrew(owner: name)
+        if tools.isReady, ownerFile.isReady, let owner = ownerFile.status, !owner.isEmpty {
+            Homebrew(owner: owner)
         }
     }
 }
 
 extension EnvironmentValues {
-    var homebrewOwner: ResourceState<String> { self[OwnerFile.self] }
+    var ownerFile: ResourceState<String> { self[OwnerFile()] }
 }
 
-enum OwnerFile: Probe {
-    static let checkInterval: Duration = .seconds(5)
-    static let path = "/etc/astrolabe-homebrew-owner"
+@Resource(.readOnly)
+struct OwnerFile {
+    static let kind = "example.ownerFile"
+    let id = ResourceID("ownerFile")
+    var checkInterval: Duration { .seconds(5) }
 
-    static func read() throws -> String {
-        let text = try String(contentsOfFile: path, encoding: .utf8)
+    func read() throws -> String {
+        let text = try String(contentsOfFile: "/etc/astrolabe-homebrew-owner", encoding: .utf8)
         return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 }

@@ -23,17 +23,17 @@ import Foundation
 @main
 struct BrewApp: Astrolabe {
     @Environment(\.commandLineTools) var tools
-    @Environment(\.homebrewOwner) var owner
+    @Environment(\.ownerFile) var ownerFile
     @Environment(\.homebrew) var homebrew
-    @Environment(\.brewList) var packages
+    @Environment(\.packageFile) var packageFile
 
     var body: some Component {
-        OwnerFile.self
-        PackageFile.self
+        OwnerFile()
+        PackageFile()
         CommandLineTools()
-        if tools.isReady, owner.isReady, let name = owner.status, !name.isEmpty {
-            Homebrew(owner: name)
-            if homebrew.isReady, packages.isReady, let packages = packages.status {
+        if tools.isReady, ownerFile.isReady, let owner = ownerFile.status, !owner.isEmpty {
+            Homebrew(owner: owner)
+            if homebrew.isReady, packageFile.isReady, let packages = packageFile.status {
                 for package in packages {
                     Brew(package.name, type: package.type, version: package.version)
                 }
@@ -43,8 +43,8 @@ struct BrewApp: Astrolabe {
 }
 
 extension EnvironmentValues {
-    var homebrewOwner: ResourceState<String> { self[OwnerFile.self] }
-    var brewList: ResourceState<[ListedPackage]> { self[PackageFile.self] }
+    var ownerFile: ResourceState<String> { self[OwnerFile()] }
+    var packageFile: ResourceState<[ListedPackage]> { self[PackageFile()] }
 }
 
 /// One line of `/etc/astrolabe-brew-packages`.
@@ -54,20 +54,25 @@ struct ListedPackage: Equatable, Sendable {
     let version: Brew.Version
 }
 
-enum OwnerFile: Probe {
-    static let checkInterval: Duration = .seconds(5)
-    static let path = "/etc/astrolabe-homebrew-owner"
+@Resource(.readOnly)
+struct OwnerFile {
+    static let kind = "example.ownerFile"
+    let id = ResourceID("ownerFile")
+    var checkInterval: Duration { .seconds(5) }
 
-    static func read() throws -> String {
-        let text = try String(contentsOfFile: path, encoding: .utf8)
+    func read() throws -> String {
+        let text = try String(contentsOfFile: "/etc/astrolabe-homebrew-owner", encoding: .utf8)
         return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 }
 
 /// `[cask] <name> [>= <version>]` per line. Blank lines and `#` comments are skipped.
-enum PackageFile: Probe {
-    static let checkInterval: Duration = .seconds(5)
+@Resource(.readOnly)
+struct PackageFile {
+    static let kind = "example.packageFile"
     static let path = "/etc/astrolabe-brew-packages"
+    let id = ResourceID("packageFile")
+    var checkInterval: Duration { .seconds(5) }
 
     struct UnparseableLine: Error, CustomStringConvertible {
         let number: Int
@@ -75,13 +80,13 @@ enum PackageFile: Probe {
         var description: String { "\(PackageFile.path):\(number): expected `[cask] <name> [>= <version>]`, got `\(line)`" }
     }
 
-    static func read() throws -> [ListedPackage] {
-        let text = try String(contentsOfFile: path, encoding: .utf8)
+    func read() throws -> [ListedPackage] {
+        let text = try String(contentsOfFile: Self.path, encoding: .utf8)
         var packages: [ListedPackage] = []
         for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             let content = line.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
             guard !content.isEmpty else { continue }
-            guard let package = parse(content) else { throw UnparseableLine(number: index + 1, line: String(line)) }
+            guard let package = Self.parse(content) else { throw UnparseableLine(number: index + 1, line: String(line)) }
             packages.append(package)
         }
         return packages

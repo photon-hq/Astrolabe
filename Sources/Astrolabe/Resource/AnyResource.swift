@@ -16,6 +16,7 @@ struct AnyResource: Sendable, Equatable {
 
     var id: ResourceID { base.id }
     var type: any Resource.Type { Swift.type(of: base) }
+    var isWritable: Bool { base is any WritableResource }
     var kind: String { type.kind }
     var policy: RetryPolicy { type.retryPolicy }
     var timeout: Duration { type.timeout }
@@ -35,12 +36,15 @@ struct AnyResource: Sendable, Equatable {
     }
 
     func encode() throws -> JSONValue {
-        let data = try JSONEncoder().encode(base)
+        guard let writable = base as? any WritableResource else { throw UnsupportedWrite() }
+        let data = try JSONEncoder().encode(writable)
         return try JSONDecoder().decode(JSONValue.self, from: data)
     }
 
     static func decode(kind: String, _ json: JSONValue, registry: ResourceRegistry) throws -> AnyResource {
-        guard let type = registry.type(for: kind) else { throw DecodeError.unknownKind(kind) }
+        guard let type = registry.type(for: kind) as? any WritableResource.Type else {
+            throw DecodeError.unknownKind(kind)
+        }
         let data = try JSONEncoder().encode(json)
         return try AnyResource(JSONDecoder().decode(type, from: data))
     }
@@ -48,4 +52,6 @@ struct AnyResource: Sendable, Equatable {
     enum DecodeError: Error, Equatable {
         case unknownKind(String)
     }
+
+    struct UnsupportedWrite: Error {}
 }

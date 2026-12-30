@@ -3,7 +3,7 @@ import SwiftSyntax
 import SwiftSyntaxBuilder
 import SwiftSyntaxMacros
 
-/// `@Resource`: conforms a type to `Resource` and records it in the binary, where the engine
+/// `@Resource`: conforms a type to `WritableResource` and records it in the binary, where the engine
 /// finds it at launch:
 ///
 /// ```swift
@@ -21,7 +21,7 @@ import SwiftSyntaxMacros
 ///     )
 /// }
 ///
-/// extension StagingFile: Resource {}
+/// extension StagingFile: Resource, WritableResource {}
 /// ```
 ///
 /// The section, segment, and magic must match `ResourceRecords` in the library; `@section` takes
@@ -39,11 +39,14 @@ public struct ResourceMacro: MemberMacro, ExtensionMacro {
     ) throws -> [DeclSyntax] {
         let name = try recordedName(declaration, context)
         let protocols = declaration.inheritanceClause?.inheritedTypes.map { $0.type.trimmedDescription } ?? []
-        if !protocols.contains("Equatable"), !protocols.contains("Resource"),
+        if !protocols.contains("Equatable"), !protocols.contains("Resource"), !protocols.contains("WritableResource"),
            let equality = declaration.memberBlock.members.first(where: {
                $0.decl.as(FunctionDeclSyntax.self)?.name.text == "=="
            }) {
             context.diagnose(Diagnostic(node: Syntax(equality), message: ResourceDiagnostic.customEquality))
+        }
+        if isReadOnly(node) {
+            return try readOnlyMembers(declaration)
         }
         var members: [DeclSyntax] = [
             """
@@ -55,11 +58,7 @@ public struct ResourceMacro: MemberMacro, ExtensionMacro {
             """
         ]
         for member in declaration.memberBlock.members {
-            guard let variable = member.decl.as(VariableDeclSyntax.self),
-                  variable.attributes.contains(where: {
-                      $0.as(AttributeSyntax.self)?.attributeName.trimmedDescription.split(separator: ".").last == "Status"
-                  })
-            else { continue }
+            guard let variable = member.decl.as(VariableDeclSyntax.self), variable.isStatus else { continue }
             guard members.count == 1 else { throw ResourceDiagnostic.duplicateStatus.error(at: variable) }
             guard variable.bindings.count == 1,
                   let binding = variable.bindings.first,
@@ -81,7 +80,52 @@ public struct ResourceMacro: MemberMacro, ExtensionMacro {
         in context: some MacroExpansionContext
     ) throws -> [ExtensionDeclSyntax] {
         guard !protocols.isEmpty, (try? recordedName(declaration, context)) != nil else { return [] }
-        return [try ExtensionDeclSyntax("extension \(type.trimmed): Resource {}")]
+        if isReadOnly(node) {
+            return [try ExtensionDeclSyntax("extension \(type.trimmed): Resource {}")]
+        }
+        let conformances = protocols.map(\.trimmedDescription).joined(separator: ", ")
+        return [try ExtensionDeclSyntax("extension \(type.trimmed): \(raw: conformances) {}")]
+    }
+
+    private static func isReadOnly(_ node: AttributeSyntax) -> Bool {
+        guard case .argumentList(let arguments) = node.arguments else { return false }
+        return !arguments.isEmpty
+    }
+
+    private static func readOnlyMembers(_ declaration: some DeclGroupSyntax) throws -> [DeclSyntax] {
+        for inherited in declaration.inheritanceClause?.inheritedTypes ?? [] {
+            let name = inherited.type.trimmedDescription.split(separator: ".").last
+            if name == "WritableResource" || name == "RemovableResource" {
+                throw ResourceDiagnostic.readOnlyWrite.error(at: inherited.type)
+            }
+        }
+        var observation: TypeSyntax?
+        for member in declaration.memberBlock.members {
+            if let variable = member.decl.as(VariableDeclSyntax.self), variable.isStatus {
+                throw ResourceDiagnostic.readOnlyStatus.error(at: variable)
+            }
+            guard let function = member.decl.as(FunctionDeclSyntax.self),
+                  function.signature.parameterClause.parameters.isEmpty,
+                  !function.modifiers.contains(where: { $0.name.text == "static" || $0.name.text == "class" })
+            else { continue }
+            switch function.name.text {
+            case "rollout", "remove": throw ResourceDiagnostic.readOnlyWrite.error(at: function.name)
+            case "satisfied": throw ResourceDiagnostic.readOnlyCheck.error(at: function.name)
+            case "read": observation = function.signature.returnClause?.type
+            default: break
+            }
+        }
+        guard let observation else { throw ResourceDiagnostic.readOnlyCheck.error(at: declaration.introducer) }
+        return [
+            "public typealias Observation = \(observation.trimmed)",
+            """
+            public func satisfied() async throws -> Satisfaction {
+                let load: () async throws -> Observation = self.read
+                await Status<Observation>().publish(try await load())
+                return .satisfied
+            }
+            """
+        ]
     }
 
     /// The type's name, or `DiagnosticsError` when the declaration can't have a record.
@@ -105,6 +149,14 @@ public struct ResourceMacro: MemberMacro, ExtensionMacro {
     }
 }
 
+private extension VariableDeclSyntax {
+    var isStatus: Bool {
+        attributes.contains {
+            $0.as(AttributeSyntax.self)?.attributeName.trimmedDescription.split(separator: ".").last == "Status"
+        }
+    }
+}
+
 /// What `@Resource` reports when the declaration can't have a record.
 enum ResourceDiagnostic: String, DiagnosticMessage {
     case notAType
@@ -113,6 +165,9 @@ enum ResourceDiagnostic: String, DiagnosticMessage {
     case duplicateStatus
     case invalidStatus
     case customEquality
+    case readOnlyCheck
+    case readOnlyStatus
+    case readOnlyWrite
 
     var message: String {
         switch self {
@@ -122,6 +177,9 @@ enum ResourceDiagnostic: String, DiagnosticMessage {
         case .duplicateStatus: "a resource can publish only one `@Status` value"
         case .invalidStatus: "declare the observation as `@Status var status: Value?`"
         case .customEquality: "declare `Equatable` explicitly so the controller uses your custom `==`"
+        case .readOnlyCheck: "`@Resource(.readOnly)` requires an instance `read()` returning the observed value, not `satisfied()`"
+        case .readOnlyStatus: "`@Resource(.readOnly)` publishes the return value of `read()`; omit `@Status`"
+        case .readOnlyWrite: "`@Resource(.readOnly)` cannot roll out or remove a resource"
         }
     }
 

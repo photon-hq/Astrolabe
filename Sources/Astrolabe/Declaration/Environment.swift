@@ -27,6 +27,10 @@ public struct EnvironmentValues: Sendable {
     let registry: StatusRegistry
     var missingReads: MissingReads?
 
+    public subscript<R: Resource>(_ resource: R) -> ResourceState<R.Observation> {
+        self[R.self, id: resource.id]
+    }
+
     public subscript<R: Resource>(_ type: R.Type, id id: ResourceID) -> ResourceState<R.Observation> {
         guard let entry = registry.entries[id], entry.type == ObjectIdentifier(type) else {
             missingReads?.keys.withLock { $0[id] = type.kind }

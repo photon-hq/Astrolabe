@@ -19,7 +19,7 @@ struct StagingApp: Astrolabe {
     @Environment(\.stagingFiles) var files
 
     var body: some Component {
-        StateFile.self
+        StateFile()
         if files.isReady, let values = files.status {
             for (name, contents) in values.sorted(by: { $0.key < $1.key }) {
                 StagingFile(path: "\(StateFile.directory)/\(name)", contents: contents)

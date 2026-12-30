@@ -36,14 +36,18 @@ struct Service: RemovableResource {
     }
 }
 
-enum ConfigurationInput: Probe {
-    static let checkInterval: Duration = .seconds(5)
-    static func read() async throws -> Bool { try await ControllerApp.current!.readInput() }
+@Resource(.readOnly)
+struct ConfigurationInput {
+    static let kind = "tests.configuration"
+    let id = ResourceID("configuration")
+    var checkInterval: Duration { .seconds(5) }
+
+    func read() async throws -> Bool { try await ControllerApp.current!.readInput() }
 }
 
 extension EnvironmentValues {
     var testService: ResourceState<ServiceSample> { self[Service.self, id: Service().id] }
-    var testInput: ResourceState<Bool> { self[ConfigurationInput.self] }
+    var testInput: ResourceState<Bool> { self[ConfigurationInput()] }
 }
 
 @MainActor
@@ -75,7 +79,7 @@ final class ControllerApp: Astrolabe {
     var body: some Component {
         let _ = evaluated()
         if probe {
-            ConfigurationInput.self
+            ConfigurationInput()
             if input.isReady, input.status == true { Service("fromInput") }
         }
         for target in targets { target }

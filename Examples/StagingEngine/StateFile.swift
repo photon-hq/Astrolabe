@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 extension EnvironmentValues {
-    var stagingFiles: ResourceState<[String: String]> { self[StateFile.self] }
+    var stagingFiles: ResourceState<[String: String]> { self[StateFile()] }
 }
 
 /// `/tmp/astrolabe-staging/state.json`: `{"<name>": "<contents>", …}`.
@@ -11,10 +11,13 @@ extension EnvironmentValues {
 /// The daemon runs as root, so it only trusts the directory and the file when they are real,
 /// root-owned, and not writable by group or others, and it only accepts plain file names.
 /// Otherwise anyone could make root write files anywhere.
-enum StateFile: Probe {
-    static let checkInterval: Duration = .seconds(1)
+@Resource(.readOnly)
+struct StateFile {
+    static let kind = "example.stateFile"
     static let directory = "/tmp/astrolabe-staging"
     static let path = "\(directory)/state.json"
+    let id = ResourceID("stateFile")
+    var checkInterval: Duration { .seconds(1) }
 
     enum ReadError: Error {
         /// The path doesn't exist, or can't be inspected.
@@ -23,12 +26,12 @@ enum StateFile: Probe {
         case untrusted(String)
     }
 
-    static func read() throws -> [String: String] {
-        try checkTrusted((path as NSString).deletingLastPathComponent, directory: true)
-        try checkTrusted(path, directory: false)
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    func read() throws -> [String: String] {
+        try Self.checkTrusted(Self.directory, directory: true)
+        try Self.checkTrusted(Self.path, directory: false)
+        let data = try Data(contentsOf: URL(fileURLWithPath: Self.path))
         let files = try JSONDecoder().decode([String: String].self, from: data)
-        return files.filter { isPlainFileName($0.key) && $0.key.lowercased() != "state.json" }
+        return files.filter { Self.isPlainFileName($0.key) && $0.key.lowercased() != "state.json" }
     }
 
     static func checkTrusted(_ path: String, directory: Bool) throws {

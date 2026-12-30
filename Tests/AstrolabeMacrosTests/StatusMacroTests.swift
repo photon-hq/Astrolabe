@@ -25,7 +25,7 @@ struct StatusMacroTests {
                 public typealias Observation = Sample
             }
 
-            extension Service: Resource {
+            extension Service: Resource, WritableResource {
             }
             """
         )
@@ -46,7 +46,7 @@ struct StatusMacroTests {
                 @Status var second: Bool?
             }
 
-            extension Service: Resource {
+            extension Service: Resource, WritableResource {
             }
             """,
             diagnostics: [DiagnosticSpec(message: "a resource can publish only one `@Status` value", line: 4, column: 5)]
@@ -66,7 +66,7 @@ struct StatusMacroTests {
                 @Status var status: Int
             }
 
-            extension Service: Resource {
+            extension Service: Resource, WritableResource {
             }
             """,
             diagnostics: [DiagnosticSpec(message: "declare the observation as `@Status var status: Value?`", line: 3, column: 5)]
@@ -94,7 +94,7 @@ struct StatusMacroTests {
                 )
             }
 
-            extension Service: Resource {
+            extension Service: Resource, WritableResource {
             }
             """,
             diagnostics: [

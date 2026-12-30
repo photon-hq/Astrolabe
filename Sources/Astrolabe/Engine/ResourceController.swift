@@ -130,12 +130,13 @@ final class ResourceController {
                 verified = nil
                 return .absent
             }
-            verified = target
+            verified = target.isWritable ? target : nil
             return .ready
         case .blocked(let reason):
             restoration = nil
             return .blocked(reason: reason)
         case .drifted(let reason):
+            guard target.isWritable else { return .drifted(reason: reason) }
             if kind == .rollout {
                 writeFailed(now: now)
             } else if restoration != nil {

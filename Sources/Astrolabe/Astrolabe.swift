@@ -4,7 +4,7 @@ import Foundation
 
 /// A declarative macOS configuration. The root component; like SwiftUI's `App`.
 ///
-/// `body` reads a typed `@Environment` snapshot. Resources and probes read the Mac on their
+/// `body` reads a typed `@Environment` snapshot. Resources read the Mac on their
 /// own schedules. Closing a branch pauses management without uninstalling its resources.
 ///
 /// ```swift
@@ -19,8 +19,7 @@ import Foundation
 /// }
 /// ```
 ///
-/// Resource types aren't listed: `@Resource` records each one in the binary, and the engine
-/// finds them all at launch.
+/// `@Resource` registers writable types for recovery at launch. Read-only inputs need no records.
 @MainActor
 public protocol Astrolabe: Component, SendableMetatype {
     init()

@@ -29,8 +29,12 @@ struct Workstation: Astrolabe {
 ```
 
 `body` only selects what to manage. It reads a consistent snapshot; resource methods
-and explicitly declared `Probe` types do the I/O. Checks run at launch, on target
-changes and at each resource’s `checkInterval` (default 60 seconds). Only a
+do the I/O. Use `@Resource(.readOnly)` for an external input like a package list:
+`read()` returns the value or throws. A successful read publishes the value without
+requesting a repair or saving a recovery record.
+
+Checks run at launch, on target changes and at each resource’s `checkInterval`
+(default 60 seconds). For writable resources, only a
 `.drifted(reason:)` decision from `satisfied()` starts a repair. Raising the minimum
 from 1.0 to 1.1 when 1.2 is installed does not run an upgrade. Deleting the package
 by hand is enough to trigger repair at the next check.

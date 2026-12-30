@@ -77,8 +77,9 @@ IDs, switching branches does not uninstall the previous one.
 
 ## Author a resource
 
-`@Resource` registers the concrete type for recovery. `kind` identifies its decoding
-schema, `id` identifies the instance, and `Equatable` compares desired configuration.
+Both modes conform to `Resource`. Plain `@Resource` also adds `WritableResource`,
+which requires `rollout()` and `Codable` configuration for recovery. `kind` identifies
+the decoding schema, `id` identifies the instance, and `Equatable` compares desired configuration.
 Exclude observations, credentials and timing knobs from target equality. For a custom
 `==`, list `Equatable` explicitly on the type so Swift uses it through the protocol.
 Use computed timing properties rather than stored configuration fields.
@@ -142,8 +143,8 @@ stable and free of secrets; the engine never parses them.
 
 ## Publish observations independently of readiness
 
-Declare at most one optional `@Status` property. Its type only needs `Equatable`
-and `Sendable`. It is not encoded in the recovery snapshot. If there is no business
+On a writable resource, declare at most one optional `@Status` property. Its type
+only needs `Equatable` and `Sendable`. It is not encoded in the recovery snapshot. If there is no business
 data, omit the property entirely. A resource can `await $status.publish(sample)`
 multiple times during a single call. Awaiting publication does not wait for consumers.
 
@@ -179,37 +180,54 @@ calls and rollback attempts cannot publish into a new target.
 
 ## Read independent inputs
 
-Declare a `Probe` explicitly and read its typed state in the same environment.
-Probes have no rollout, removal or recovery record.
+Use `@Resource(.readOnly)` when Astrolabe should observe something it does not
+manage. Declare an instance in `body`, just like a writable resource. Implement
+`read()` instead of `satisfied()` and `rollout()`. The return type becomes the
+observation type, so there is no `@Status` property or manual publish call.
 
 ```swift
-enum OwnerFile: Probe {
-    static let checkInterval: Duration = .seconds(5)
+@Resource(.readOnly)
+struct OwnerFile {
+    static let kind = "example.ownerFile"
+    let id = ResourceID("ownerFile")
+    var checkInterval: Duration { .seconds(5) }
 
-    static func read() throws -> String {
+    func read() throws -> String {
         try String(contentsOfFile: "/etc/astrolabe-homebrew-owner", encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
 extension EnvironmentValues {
-    var owner: ResourceState<String> { self[OwnerFile.self] }
+    var ownerFile: ResourceState<String> { self[OwnerFile()] }
 }
 
 struct PackageManager: Component {
-    @Environment(\.owner) var owner
+    @Environment(\.commandLineTools) var tools
+    @Environment(\.ownerFile) var ownerFile
 
     var body: some Component {
-        OwnerFile.self
-        if owner.isReady, let name = owner.status, !name.isEmpty {
-            Homebrew(owner: name)
+        OwnerFile()
+        CommandLineTools()
+        if tools.isReady, ownerFile.isReady, let owner = ownerFile.status, !owner.isEmpty {
+            Homebrew(owner: owner)
         }
     }
 }
 ```
 
-Throw on unreadable or malformed input. Do not return an empty inventory for a
-failed read. Only branches using this input need to pause.
+The file supplies the **requested** owner. Homebrew checks and repairs actual
+ownership. If the owner is fixed, skip the file and write `Homebrew(owner: "ops")`.
+`self[OwnerFile()]` looks up the type and ID in the snapshot; it does not read
+the file or start a controller.
+
+`read()` may be synchronous or asynchronous. Its result only needs `Equatable`
+and `Sendable`, not `Codable`. A successful read of `false`, an
+empty list or an empty string is still **ready**. Use the value in `body` to
+decide what to declare. Throw on unreadable or malformed input. A throw or timeout
+clears the last observation and retries with backoff; only dependent branches
+need to pause. Read-only resources have a 60-second default timeout, cannot roll
+out or be removed, and never create recovery records.
 
 ## Built-in evidence
 
@@ -270,15 +288,15 @@ Dry-run reports ready, drift and the proposed repair, blocked, failed, paused an
 explicit removal intent. It never calls `rollout()` or `remove()`, writes records
 or persistent caches, or creates a software update trigger. A check that would
 require a write reports that the result is unverified. Closed gates are not
-speculatively opened. Custom resources and probes must keep reads side-effect free.
+speculatively opened. Keep both `satisfied()` and `read()` free of side effects.
 
 ## Migrating from the previous Next engine
 
 1. Preserve old `kind` strings and ID strings, wrapping IDs in `ResourceID`. Keep
    decoding old configuration fields. Replace `compute`, `@Monitor` and static
    lifecycle methods with instance `satisfied()` and `rollout()` methods.
-2. Replace `@Fact` and `@FactEntry` with typed resource status or an explicit
-   `Probe`. Do not use a transient failed gate as an uninstall instruction.
+2. Replace `@Fact` and `@FactEntry` with typed resource status or a
+   `@Resource(.readOnly)` input. Do not use a transient failed gate as an uninstall instruction.
 3. Audit every former implicit deletion. Express deliberate removals with
    `.absent()` and verify the dry-run output before applying.
 4. Stop the old daemon and back up `/Library/Application Support/Astrolabe`,

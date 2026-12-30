@@ -25,7 +25,7 @@ struct ResourceMacroTests {
                 )
             }
 
-            extension StagingFile: Resource {
+            extension StagingFile: Resource, WritableResource {
             }
             """
         )
@@ -56,7 +56,7 @@ struct ResourceMacroTests {
                 }
             }
 
-            extension Brew.Formula: Resource {
+            extension Brew.Formula: Resource, WritableResource {
             }
             """
         )

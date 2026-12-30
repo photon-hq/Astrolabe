@@ -8,8 +8,8 @@
 ///     @Environment(\.stagingFiles) var files
 ///
 ///     var body: some Component {
-///         StateFile.self
-///         if let values = files.status {
+///         StateFile()
+///         if files.isReady, let values = files.status {
 ///             for (name, contents) in values.sorted(by: { $0.key < $1.key }) {
 ///                 StagingFile(path: "/tmp/astrolabe-staging/\(name)", contents: contents)
 ///             }

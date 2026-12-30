@@ -148,9 +148,9 @@ final class Engine<App: Astrolabe> {
             } else {
                 controllers[id] = ResourceController(resource, now: now)
             }
-            if let controller = controllers[id], !(resource.base is any ReadOnlyResource) {
+            if let controller = controllers[id] {
                 do {
-                    controller.verified = try store.previous(for: resource, registry: registry)
+                    controller.verified = resource.isWritable ? try store.previous(for: resource, registry: registry) : nil
                 } catch {
                     controller.due = nil
                     report(.error, "astrolabe.records.undecodable", resource)
@@ -187,7 +187,8 @@ final class Engine<App: Astrolabe> {
         switch condition {
         case .unknown: target.presence == .absent ? "ensure absent (not verified)" : "not verified"
         case .ready: "ready"
-        case .drifted(let reason): "drifted; would roll out: \(reason)"
+        case .drifted(let reason):
+            target.isWritable ? "drifted; would roll out: \(reason)" : "drifted (read-only): \(reason)"
         case .blocked(let reason): "blocked: \(reason)"
         case .paused: "paused"
         case .failed(let message): "failed: \(message)"
@@ -264,7 +265,7 @@ final class Engine<App: Astrolabe> {
         wake.signal()
         guard !stopping, controller.active, operation.cancellation == nil else { return }
         let resource = controller.target
-        if case .success(.satisfied) = result, mode == .apply, !(resource.base is any ReadOnlyResource),
+        if case .success(.satisfied) = result, mode == .apply, resource.isWritable,
            let verified = operation.kind.restoring ? controller.restoration : resource {
             do {
                 try store.verify(verified, wrote: operation.kind.writes)

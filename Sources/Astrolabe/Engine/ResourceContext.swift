@@ -23,10 +23,13 @@ enum ResourceContext {
                         case .check, .checkRollback:
                             return try await resource.base.satisfied()
                         case .rollout, .rollback:
-                            return try await resource.base.rollout()
+                            guard let writable = resource.base as? any WritableResource else {
+                                throw AnyResource.UnsupportedWrite()
+                            }
+                            return try await writable.rollout()
                         case .remove:
                             guard let removable = resource.base as? any RemovableResource else {
-                                throw UnsupportedRemoval()
+                                throw AnyResource.UnsupportedWrite()
                             }
                             try await removable.remove()
                             return .satisfied
@@ -36,8 +39,6 @@ enum ResourceContext {
             }
         }
     }
-
-    private struct UnsupportedRemoval: Error {}
 }
 
 final class StatusPublisher: Sendable {
