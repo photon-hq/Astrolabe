@@ -6,8 +6,7 @@ import Foundation
 protocol PkgSystem: Sendable {
     // MARK: Receipts
 
-    /// Every receipt id on the Mac, from the receipt databases' file names. No subprocess, so
-    /// the fact can read it every minute. Throws when a database can't be read.
+    /// Every receipt id on the Mac. Throws when a database can't be read.
     func receipts() throws -> Set<String>
 
     /// Every receipt id with its database file's modification date. `installer` rewrites the
@@ -32,7 +31,7 @@ protocol PkgSystem: Sendable {
     /// trusted identity.
     func checkSignature(_ pkg: URL) async throws
 
-    /// `installer -pkg … -target /`, streamed to the log. Throws `PkgError.installFailed`.
+    /// `installer -pkg … -target /`. Throws `PkgError.installFailed`.
     func install(_ pkg: URL, allowUntrusted: Bool) async throws
 
     // MARK: Files
@@ -52,7 +51,7 @@ protocol PkgSystem: Sendable {
     /// The marker of the package keyed `key`, or `nil` when there's none.
     func marker(_ key: String) throws -> PkgMarker?
 
-    /// Every marker on the Mac. One that can't be decoded is skipped, with a log.
+    /// Every marker on the Mac. An unreadable marker makes ownership uncertain.
     func markers() throws -> [PkgMarker]
 
     func writeMarker(_ marker: PkgMarker) throws
@@ -80,8 +79,7 @@ protocol PkgSystem: Sendable {
     /// `GitHubReleases.latestTag` for `query`.
     func latestTag(_ query: LatestTagQuery) async throws -> String
 
-    /// Every `.latest` tag checked so far, from disk. Throws when the file can't be decoded:
-    /// read as empty while GitHub is unreachable, every `.latest` package would be uninstalled.
+    /// Every `.latest` tag checked so far, from disk. Throws when the file can't be decoded.
     func latestTagCache() throws -> [LatestTagQuery: LatestTagEntry]
 
     func writeLatestTagCache(_ cache: [LatestTagQuery: LatestTagEntry]) throws
@@ -106,18 +104,6 @@ struct LatestTagEntry: Codable, Sendable, Equatable {
 struct ReceiptPaths: Equatable, Sendable {
     var files: [String] = []
     var directories: [String] = []
-}
-
-/// What Astrolabe installed for one `Pkg`: written and checked by its rollout, read by its
-/// removal and the `installed` fact. At `<Persistence.directory>/pkg/<percent-encoded key>.json`.
-struct PkgMarker: Codable, Equatable, Sendable {
-    /// `PkgSource.key`.
-    let key: String
-    /// `PkgInstall.compute` of what was installed. Empty while an upgrade's cleanup is unfinished.
-    let hash: String
-    /// Sorted. Empty for a package that writes no receipt.
-    let receipts: [String]
-    let installedAt: Date
 }
 
 /// The real `PkgSystem`: `pkgutil`, `installer`, and the receipt databases.
@@ -162,7 +148,9 @@ struct InstallerPkgSystem: PkgSystem {
     func receiptStamps() throws -> [String: Date] {
         var stamps: [String: Date] = [:]
         for (id, path) in try receiptFiles() {
-            let modified = try FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date ?? .distantPast
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let modified = attributes[.modificationDate] as? Date else { throw PkgError.unreadableReceipt(id) }
             stamps[id] = max(stamps[id] ?? .distantPast, modified)
         }
         return stamps
@@ -179,7 +167,9 @@ struct InstallerPkgSystem: PkgSystem {
                 continue
             }
             for name in names where name.hasSuffix(".plist") {
-                found.append((String(name.dropLast(".plist".count)), "\(directory)/\(name)"))
+                let id = String(name.dropLast(".plist".count))
+                guard PkgMarker.validReceiptID(id) else { throw PkgError.unsafeOwnership }
+                found.append((id, "\(directory)/\(name)"))
             }
         }
         return found
@@ -187,15 +177,19 @@ struct InstallerPkgSystem: PkgSystem {
 
     func receiptPaths(_ id: String) async throws -> ReceiptPaths {
         let info = try await ProcessRunner.run(Self.pkgutil, arguments: ["--pkg-info-plist", id], timeout: ProcessRunner.Timeout.probe)
-        guard let plist = try PropertyListSerialization.propertyList(from: Data(info.standardOutput.utf8), format: nil) as? [String: Any] else {
+        guard let plist = try PropertyListSerialization.propertyList(from: Data(info.standardOutput.utf8), format: nil) as? [String: Any],
+              plist["pkgid"] as? String == id, let volume = plist["volume"] as? String, volume.hasPrefix("/"),
+              let base = Self.join([volume, plist["install-location"] as? String ?? ""]) else {
             throw PkgError.unreadableReceipt(id)
         }
-        let base = Self.join([plist["volume"] as? String ?? "/", plist["install-location"] as? String ?? ""]) ?? "/"
         func list(_ only: String) async throws -> [String] {
             let result = try await ProcessRunner.run(
                 Self.pkgutil, arguments: [only, "--files", id], timeout: ProcessRunner.Timeout.probe, limit: Self.listingLimit
             )
-            return result.standardOutput.split(whereSeparator: \.isNewline).compactMap { Self.join([base, String($0)]) }
+            return try result.standardOutput.split(whereSeparator: \.isNewline).map {
+                guard let path = Self.join([base, String($0)]) else { throw PkgError.unreadableReceipt(id) }
+                return Self.physicalPath(path)
+            }
         }
         return ReceiptPaths(files: try await list("--only-files"), directories: try await list("--only-dirs"))
     }
@@ -235,43 +229,46 @@ struct InstallerPkgSystem: PkgSystem {
         var arguments = ["-pkg", pkg.path, "-target", "/"]
         if allowUntrusted { arguments.insert("-allowUntrusted", at: 0) }
         do {
-            // Streamed: `installer` runs the package's own scripts, which can be arbitrarily chatty.
-            try await ProcessRunner.stream(Self.installer, arguments: arguments, timeout: ProcessRunner.Timeout.install) { line in
-                print("[Astrolabe] installer: \(line)")
-            }
-        } catch ReconcileError.processFailed(_, _, let output) {
-            throw PkgError.installFailed(output: output)
+            try await ProcessRunner.stream(Self.installer, arguments: arguments, timeout: ProcessRunner.Timeout.install)
+        } catch ReconcileError.processFailed {
+            throw PkgError.installFailed(output: "")
         }
     }
 
     // MARK: Files
 
     func deleteFile(_ path: String) throws {
-        var info = stat()
-        guard lstat(path, &info) == 0 else {
-            if errno == ENOENT || errno == ENOTDIR { return }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        guard info.st_mode & S_IFMT != S_IFDIR else { return }
-        guard unlink(path) == 0 || errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try unlinkReceiptPath(path, directory: false)
     }
 
     func removeDirectoryIfEmpty(_ path: String) throws {
-        var info = stat()
-        guard lstat(path, &info) == 0 else {
-            if errno == ENOENT || errno == ENOTDIR { return }
+        try unlinkReceiptPath(path, directory: true)
+    }
+
+    private func unlinkReceiptPath(_ path: String, directory: Bool) throws {
+        guard Self.join([path]) == path, path != "/" else { throw PkgError.unsafeOwnership }
+        let name = (path as NSString).lastPathComponent
+        let parent = Self.physicalPath((path as NSString).deletingLastPathComponent)
+        let fd = open(parent, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
+        guard fd >= 0 else {
+            if errno == ENOENT { return }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        // A link in place of the directory is left, and so is what it points at.
-        guard info.st_mode & S_IFMT == S_IFDIR else { return }
-        guard rmdir(path) == 0 else {
-            if [ENOTEMPTY, EEXIST, ENOENT, EBUSY].contains(errno) { return }
+        defer { close(fd) }
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard directory == (info.st_mode & S_IFMT == S_IFDIR) else { return }
+        guard unlinkat(fd, name, directory ? AT_REMOVEDIR : 0) == 0 else {
+            if errno == ENOENT || (directory && [ENOTEMPTY, EEXIST, EBUSY].contains(errno)) { return }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
     func bootout(plist path: String, agent: Bool) async {
-        guard let data = FileManager.default.contents(atPath: path),
+        guard let data = try? Self.readFile(path),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let label = plist["Label"] as? String
         else {
@@ -291,8 +288,10 @@ struct InstallerPkgSystem: PkgSystem {
     // MARK: Markers
 
     func marker(_ key: String) throws -> PkgMarker? {
-        guard let data = FileManager.default.contents(atPath: markerURL(key).path) else { return nil }
-        return try Self.decoder.decode(PkgMarker.self, from: data)
+        guard let data = try Self.readFile(markerURL(key).path) else { return nil }
+        let marker = try Self.decoder.decode(PkgMarker.self, from: data)
+        try marker.validate(key: key)
+        return marker
     }
 
     func markers() throws -> [PkgMarker] {
@@ -302,26 +301,23 @@ struct InstallerPkgSystem: PkgSystem {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return []
         }
-        return names.filter { $0.hasSuffix(".json") }.sorted().compactMap { name in
-            guard let data = FileManager.default.contents(atPath: markerDirectory.appendingPathComponent(name).path) else { return nil }
-            do {
-                return try Self.decoder.decode(PkgMarker.self, from: data)
-            } catch {
-                print("[Astrolabe] skipping unreadable pkg marker \(name): \(error)")
-                return nil
-            }
+        return try names.filter { $0.hasSuffix(".json") }.sorted().map { name in
+            guard let key = String(name.dropLast(5)).removingPercentEncoding, markerURL(key).lastPathComponent == name,
+                  let marker = try marker(key) else { throw PkgError.invalidMarker }
+            return marker
         }
     }
 
     func writeMarker(_ marker: PkgMarker) throws {
+        try marker.validate(key: marker.key)
         try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
         try Self.encoder.encode(marker).write(to: markerURL(marker.key), options: .atomic)
     }
 
     func deleteMarker(_ key: String) throws {
-        do {
-            try FileManager.default.removeItem(at: markerURL(key))
-        } catch let error as CocoaError where error.code == .fileNoSuchFile {}
+        guard unlink(markerURL(key).path) == 0 || errno == ENOENT else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     // MARK: Downloads
@@ -341,11 +337,18 @@ struct InstallerPkgSystem: PkgSystem {
     }
 
     func download(_ request: URLRequest, to destination: URL) async throws {
-        let (file, response) = try await Self.downloadSession.download(for: request)
+        let file: URL
+        let response: URLResponse
+        do {
+            (file, response) = try await Self.downloadSession.download(for: request)
+        } catch let error as URLError {
+            try Task.checkCancellation()
+            throw PkgError.downloadFailed(url: "", status: error.errorCode)
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard status == 200 else {
             try? FileManager.default.removeItem(at: file)
-            throw PkgError.downloadFailed(url: request.url?.absoluteString ?? "", status: status)
+            throw PkgError.downloadFailed(url: "", status: status)
         }
         try FileManager.default.moveItem(at: file, to: destination)
     }
@@ -367,7 +370,7 @@ struct InstallerPkgSystem: PkgSystem {
     }
 
     func latestTagCache() throws -> [LatestTagQuery: LatestTagEntry] {
-        guard let data = FileManager.default.contents(atPath: latestTagsURL.path) else { return [:] }
+        guard let data = try Self.readFile(latestTagsURL.path) else { return [:] }
         let cached = try Self.decoder.decode([CachedTag].self, from: data)
         return Dictionary(cached.map { ($0.query, $0.entry) }, uniquingKeysWith: { _, last in last })
     }
@@ -401,13 +404,32 @@ struct InstallerPkgSystem: PkgSystem {
         return markerDirectory.appendingPathComponent("\(name).json")
     }
 
+    private static func physicalPath(_ path: String) -> String {
+        for prefix in ["/var", "/etc", "/tmp"] where path == prefix || path.hasPrefix(prefix + "/") {
+            return "/private" + path
+        }
+        return path
+    }
+
+    private static func readFile(_ path: String) throws -> Data? {
+        let fd = open(physicalPath(path), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw PkgError.unsafeOwnership }
+        return try handle.readToEnd() ?? Data()
+    }
+
     /// `["/", "usr/local", "./bin/tool"]` → `/usr/local/bin/tool`. `nil` for a path through `..`.
     /// Never `standardizingPath`: it rewrites `/private/var` to `/var`.
     static func join(_ parts: [String]) -> String? {
         var components: [Substring] = []
         for part in parts {
             for component in part.split(separator: "/") where component != "." {
-                guard component != ".." else { return nil }
+                guard component != "..", !component.contains("\0") else { return nil }
                 components.append(component)
             }
         }

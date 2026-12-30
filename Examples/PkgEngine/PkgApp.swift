@@ -5,15 +5,14 @@ import Astrolabe
 /// under `/usr/local/Installomator`.
 ///
 /// ```sh
-/// sudo .build/debug/PkgEngine --dry-run   # rollout pkg:Installomator/Installomator@…, once the tag is read
+/// sudo .build/debug/PkgEngine --dry-run
 /// sudo .build/debug/PkgEngine             # installs the daemon
 /// pkgutil --pkgs | grep -i installomator  # the receipt rollout read from the .pkg
 /// ls "/Library/Application Support/Astrolabe/pkg/"
 /// ```
 ///
 /// `sudo pkgutil --forget <id>` and it's installed again within a minute. A new release
-/// upgrades it in place within the hour. Pin it with `tag: "v10.8"`; drop the line and it's
-/// uninstalled, also across a restart.
+/// upgrades it in place within the hour. Dropping the declaration pauses management.
 @main
 struct PkgApp: Astrolabe {
     var body: some Component {

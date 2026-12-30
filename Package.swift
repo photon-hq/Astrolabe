@@ -48,7 +48,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AstrolabeTests",
-            dependencies: ["Astrolabe", "AstrolabeUtils"]
+            dependencies: ["Astrolabe", "AstrolabeUtils", "StagingEngine"]
         ),
         .testTarget(
             name: "AstrolabeMacrosTests",

@@ -34,3 +34,8 @@ public struct ResourceLeaf<R: Resource>: Component {
     public typealias Body = Never
     let resource: R
 }
+
+public struct AbsentResource: Component {
+    public typealias Body = Never
+    let resource: any RemovableResource
+}

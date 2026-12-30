@@ -1,22 +1,24 @@
 /// A piece of a declaration.
 ///
 /// Mirrors SwiftUI's `View`: a component only has a `body`, and the engine walks bodies until it
-/// reaches resources. `body` is evaluated on the main actor while the engine records which facts
-/// it reads with `@Fact`; a change to any of them runs the next pass.
+/// reaches resources. `body` is evaluated on the main actor with one immutable state snapshot.
 ///
 /// ```swift
 /// struct DevFiles: Component {
-///     @Fact(\.stagingFiles) var files
+///     @Environment(\.stagingFiles) var files
 ///
 ///     var body: some Component {
-///         for (name, contents) in files.sorted(by: { $0.key < $1.key }) {
-///             StagingFile(path: "/tmp/astrolabe-staging/\(name)", contents: contents)
+///         StateFile()
+///         if files.isReady, let values = files.status {
+///             for (name, contents) in values.sorted(by: { $0.key < $1.key }) {
+///                 StagingFile(path: "/tmp/astrolabe-staging/\(name)", contents: contents)
+///             }
 ///         }
 ///     }
 /// }
 /// ```
 ///
-/// `body` reads facts only: no I/O, and never the records.
+/// Do not perform I/O or read recovery records in `body`.
 @MainActor
 public protocol Component {
     associatedtype Body: Component

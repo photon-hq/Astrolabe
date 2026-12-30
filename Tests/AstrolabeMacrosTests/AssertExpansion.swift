@@ -3,10 +3,9 @@ import SwiftSyntaxMacroExpansion
 import SwiftSyntaxMacrosGenericTestSupport
 import Testing
 
-/// Every macro in the plugin, by attribute name. `@Resource`'s extension role adds `Resource`.
+/// Every macro in the plugin, by attribute name.
 private let macros = [
-    "FactEntry": MacroSpec(type: FactEntryMacro.self),
-    "Resource": MacroSpec(type: ResourceMacro.self, conformances: ["Resource"]),
+    "Resource": MacroSpec(type: ResourceMacro.self, conformances: ["Resource", "WritableResource"]),
 ]
 
 /// `assertMacroExpansion`, reporting through swift-testing.

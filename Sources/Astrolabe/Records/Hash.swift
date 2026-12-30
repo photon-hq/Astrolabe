@@ -1,19 +1,19 @@
 import CryptoKit
 import Foundation
 
-/// Stable hashing for `Resource.compute`.
+/// Compatibility with pre-controller package installation markers.
 ///
 /// Each part is written as a type tag, a big-endian length, and its bytes, and the whole stream
 /// is SHA-256'd. The length prefixes keep `("ab", "c")` distinct from `("a", "bc")`. It avoids
 /// `JSONEncoder` (whose output isn't guaranteed stable across Foundation versions) and
 /// `hashValue` (which is seeded per process).
-public enum Hash {
+enum Hash {
     /// The lowercase hex SHA-256 of `parts`.
     ///
     /// ```swift
     /// Hash.of("staging.file", f.path, f.contents)
     /// ```
-    public static func of(_ parts: any HashPart...) -> String {
+    static func of(_ parts: any HashPart...) -> String {
         of(parts: parts)
     }
 
@@ -27,12 +27,12 @@ public enum Hash {
 }
 
 /// A value `Hash.of` accepts: `String`, `Int`, `Bool`, optionals, and arrays of those.
-public protocol HashPart {
+protocol HashPart {
     func encode(into encoder: inout HashEncoder)
 }
 
 /// The byte stream `Hash.of` digests.
-public struct HashEncoder {
+struct HashEncoder {
     fileprivate(set) var bytes: [UInt8] = []
 
     fileprivate init() {}
@@ -57,25 +57,25 @@ public struct HashEncoder {
 }
 
 extension String: HashPart {
-    public func encode(into encoder: inout HashEncoder) {
+    func encode(into encoder: inout HashEncoder) {
         encoder.append(tag: .string, Array(utf8))
     }
 }
 
 extension Int: HashPart {
-    public func encode(into encoder: inout HashEncoder) {
+    func encode(into encoder: inout HashEncoder) {
         encoder.append(tag: .int, withUnsafeBytes(of: Int64(self).bigEndian, Array.init))
     }
 }
 
 extension Bool: HashPart {
-    public func encode(into encoder: inout HashEncoder) {
+    func encode(into encoder: inout HashEncoder) {
         encoder.append(tag: .bool, [self ? 1 : 0])
     }
 }
 
 extension Optional: HashPart where Wrapped: HashPart {
-    public func encode(into encoder: inout HashEncoder) {
+    func encode(into encoder: inout HashEncoder) {
         switch self {
         case .none: encoder.append(tag: .none, [])
         case .some(let value): encoder.appendNested(tag: .some) { value.encode(into: &$0) }
@@ -84,7 +84,7 @@ extension Optional: HashPart where Wrapped: HashPart {
 }
 
 extension Array: HashPart where Element: HashPart {
-    public func encode(into encoder: inout HashEncoder) {
+    func encode(into encoder: inout HashEncoder) {
         encoder.appendNested(tag: .array) { nested in
             for element in self { element.encode(into: &nested) }
         }

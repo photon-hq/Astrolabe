@@ -16,40 +16,35 @@ import Foundation
 /// echo ops | sudo tee /etc/astrolabe-homebrew-owner
 /// printf 'wget\ncask firefox\n' | sudo tee /etc/astrolabe-brew-packages.new >/dev/null
 /// sudo mv /etc/astrolabe-brew-packages.new /etc/astrolabe-brew-packages
-/// sudo .build/release/BrewEngine --dry-run   # rollout brew:formula:wget@…, once Homebrew is there
+/// sudo .build/release/BrewEngine --dry-run
 /// sudo .build/release/BrewEngine             # installs the daemon
 /// ```
 ///
-/// Write the list to a temp file and `mv` it into place: `sudo tee` truncates first, and a read
-/// in that instant would see an empty list and uninstall everything.
-///
-/// Add a line and the package installs. Remove it and it's uninstalled. Run
-/// `brew as-brew-user uninstall wget` and it's back within a minute.
 @main
 struct BrewApp: Astrolabe {
-    @Fact(\.homebrewOwner) var owner
-    @Fact(\.brewList) var packages
+    @Environment(\.commandLineTools) var tools
+    @Environment(\.ownerFile) var ownerFile
+    @Environment(\.homebrew) var homebrew
+    @Environment(\.packageFile) var packageFile
 
     var body: some Component {
+        OwnerFile()
+        PackageFile()
         CommandLineTools()
-        if let owner {
+        if tools.isReady, ownerFile.isReady, let owner = ownerFile.status, !owner.isEmpty {
             Homebrew(owner: owner)
-        }
-        for package in packages {
-            Brew(package.name, type: package.type, version: package.version)
+            if homebrew.isReady, packageFile.isReady, let packages = packageFile.status {
+                for package in packages {
+                    Brew(package.name, type: package.type, version: package.version)
+                }
+            }
         }
     }
 }
 
-extension Facts {
-    /// The first line of `/etc/astrolabe-homebrew-owner`, or `nil` when it's missing or empty.
-    @FactEntry(schedule: .every(.seconds(5)), read: { OwnerFile.read() })
-    var homebrewOwner: String?
-
-    /// A missing file reads as `[]`: nothing declared. An unreadable file or an unparseable line
-    /// throws, so the engine keeps the last list rather than uninstalling everything.
-    @FactEntry(schedule: .every(.seconds(5)), read: { try PackageFile.read() })
-    var brewList: [ListedPackage] = []
+extension EnvironmentValues {
+    var ownerFile: ResourceState<String> { self[OwnerFile()] }
+    var packageFile: ResourceState<[ListedPackage]> { self[PackageFile()] }
 }
 
 /// One line of `/etc/astrolabe-brew-packages`.
@@ -59,20 +54,25 @@ struct ListedPackage: Equatable, Sendable {
     let version: Brew.Version
 }
 
-enum OwnerFile {
-    static let path = "/etc/astrolabe-homebrew-owner"
+@Resource(.readOnly)
+struct OwnerFile {
+    static let kind = "example.ownerFile"
+    let id = ResourceID("ownerFile")
+    var checkInterval: Duration { .seconds(5) }
 
-    /// Never throws: a missing file is a real reading, "no owner", not a failed one.
-    static func read() -> String? {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let owner = text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
-        return owner.isEmpty ? nil : owner
+    func read() throws -> String {
+        let text = try String(contentsOfFile: "/etc/astrolabe-homebrew-owner", encoding: .utf8)
+        return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 }
 
 /// `[cask] <name> [>= <version>]` per line. Blank lines and `#` comments are skipped.
-enum PackageFile {
+@Resource(.readOnly)
+struct PackageFile {
+    static let kind = "example.packageFile"
     static let path = "/etc/astrolabe-brew-packages"
+    let id = ResourceID("packageFile")
+    var checkInterval: Duration { .seconds(5) }
 
     struct UnparseableLine: Error, CustomStringConvertible {
         let number: Int
@@ -80,14 +80,13 @@ enum PackageFile {
         var description: String { "\(PackageFile.path):\(number): expected `[cask] <name> [>= <version>]`, got `\(line)`" }
     }
 
-    static func read() throws -> [ListedPackage] {
-        guard FileManager.default.fileExists(atPath: path) else { return [] }
-        let text = try String(contentsOfFile: path, encoding: .utf8)
+    func read() throws -> [ListedPackage] {
+        let text = try String(contentsOfFile: Self.path, encoding: .utf8)
         var packages: [ListedPackage] = []
         for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             let content = line.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
             guard !content.isEmpty else { continue }
-            guard let package = parse(content) else { throw UnparseableLine(number: index + 1, line: String(line)) }
+            guard let package = Self.parse(content) else { throw UnparseableLine(number: index + 1, line: String(line)) }
             packages.append(package)
         }
         return packages

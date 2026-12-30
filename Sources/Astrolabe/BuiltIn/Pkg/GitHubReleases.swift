@@ -3,20 +3,7 @@ import Foundation
 /// The GitHub Releases API: what `Pkg(.gitHub(…))` installs from, and what `tag: .latest`
 /// checks.
 ///
-/// `latestTag` is public for apps that want a repo's newest tag in a fact of their own, e.g. to
-/// gate other components on it:
-///
-/// ```swift
-/// extension Facts {
-///     /// Hourly. A failed read keeps the last tag.
-///     @FactEntry(schedule: .every(.seconds(3600)), read: {
-///         try await GitHubReleases.latestTag("org/tool")
-///     })
-///     var toolTag: String?
-/// }
-/// ```
-///
-/// To install the newest release, declare `Pkg(.gitHub("org/tool", tag: .latest))` instead.
+/// For the newest release, declare `Pkg(.gitHub("org/tool", tag: .latest))`.
 public enum GitHubReleases {
     /// How `latestTag` ranks the releases it keeps.
     public enum Order: String, Codable, Sendable, Hashable {
@@ -37,8 +24,7 @@ public enum GitHubReleases {
     /// - `asset`: keep releases with an asset that matches, e.g. ones that ship a `.pkg` yet.
     /// - `order`: rank by publication (the default) or by version.
     ///
-    /// Throws when nothing matches, or the request fails: never returns a guess. In a fact's
-    /// `read`, a throw keeps the last tag.
+    /// Throws when nothing matches, or the request fails: never returns a guess.
     public static func latestTag(
         _ repo: String,
         token: GitHubToken? = nil,
@@ -104,7 +90,7 @@ public enum GitHubReleases {
 
     // MARK: - Fetch
 
-    /// Every request runs under `PkgContext.lock` or in a fact read: a stalled one must end.
+    /// A stalled request must not hold up an installation indefinitely.
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
@@ -250,8 +236,8 @@ public struct GitHubTag: Codable, Sendable, Hashable, ExpressibleByStringLiteral
     /// release must have the asset `Pkg` installs, so a release whose assets are still
     /// uploading is skipped.
     ///
-    /// Checked hourly. A new release moves the hash and upgrades in place. A failed check keeps
-    /// the last tag, also across a restart, and never uninstalls.
+    /// Checked hourly. A new release upgrades in place. A failed check keeps the last tag,
+    /// also across a restart, and never uninstalls.
     public static func latest(
         prereleases: Bool = false,
         matching tag: String? = nil,
@@ -286,8 +272,7 @@ public struct GitHubTag: Codable, Sendable, Hashable, ExpressibleByStringLiteral
 }
 
 /// Where a GitHub token is on the Mac. Only the reference is in the declaration and in
-/// `records.json`; the token is read when it's used. Never part of a hash: rotating the token
-/// reinstalls nothing.
+/// `records.json`; the token is read when it's used. Rotating the token reinstalls nothing.
 public enum GitHubToken: Codable, Sendable, Hashable {
     /// A file holding the token, e.g. `/etc/astrolabe/github-token`, readable by root.
     case file(String)
@@ -388,7 +373,7 @@ public struct GitHubAsset: Decodable, Sendable {
         enum FilenameCodingKeys: String, CodingKey { case _0 = "name" }
         enum RegexCodingKeys: String, CodingKey { case _0 = "pattern" }
 
-        /// What `PkgInstall.compute` hashes.
+        /// The asset selector in an older installation marker.
         var hashDescription: String {
             switch self {
             case .pkg: "pkg"

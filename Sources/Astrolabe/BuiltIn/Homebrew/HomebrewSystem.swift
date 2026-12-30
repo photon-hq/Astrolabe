@@ -10,10 +10,10 @@ protocol HomebrewSystem: Sendable {
     /// From the password database. `nil` when there's no such user.
     func uid(of user: String) -> uid_t?
 
-    /// Every account that owns part of Homebrew, sorted, without duplicates: the `owners` fact's
-    /// reading. `lstat` of the prefix, of `Cellar`, `Caskroom`, `opt` and `bin`, and of each entry
+    /// Every account that owns part of Homebrew, sorted, without duplicates.
+    /// `lstat` of the prefix, of `Cellar`, `Caskroom`, `opt` and `bin`, and of each entry
     /// directly inside them; an owner with no account reads as `#<uid>`. `[]` when `bin/brew`
-    /// isn't executable. Throws when a directory that's there can't be read, so a hiccup never
+    /// isn't present. Throws when a directory that's there can't be read, so a hiccup never
     /// reads as "not installed".
     func owners() throws -> [String]
 
@@ -26,8 +26,8 @@ protocol HomebrewSystem: Sendable {
     /// one name alone: the owner can hard-link root's files into the prefix.
     func reown(_ user: String) async throws
 
-    /// Fetches Homebrew's `install.sh` and runs it as `user` with `NONINTERACTIVE=1`, streamed
-    /// to the log. It refuses root, and needs no `sudo` once `user` owns the prefix.
+    /// Fetches Homebrew's `install.sh` and runs it as `user` with `NONINTERACTIVE=1`.
+    /// It refuses root, and needs no `sudo` once `user` owns the prefix.
     func runInstallScript(as user: String) async throws
 
     /// Writes `/etc/paths.d/homebrew`, so every shell finds `brew`. `install.sh` skips it
@@ -46,8 +46,9 @@ protocol HomebrewSystem: Sendable {
     /// installed", and a stray file never stalls the engine.
     func packages() throws -> BrewPackages
 
-    /// `brew <arguments>` as `user`, with the prefix first on `PATH`, streamed to the log as
-    /// `[Astrolabe] brew: …`. Throws on a non-zero exit.
+    func packageVersion(_ short: String, type: Brew.PackageType) throws -> String?
+
+    /// `brew <arguments>` as `user`, with the prefix first on `PATH`. Throws on a non-zero exit.
     func brew(_ arguments: [String], as user: String) async throws
 }
 
@@ -78,7 +79,10 @@ struct InstallScriptHomebrew: HomebrewSystem {
     }
 
     func owners() throws -> [String] {
-        guard access(Self.brew, X_OK) == 0 else { return [] }
+        guard access(Self.brew, X_OK) == 0 else {
+            if errno == ENOENT { return [] }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         var uids: Set<uid_t> = []
         if let prefix = try Self.entry(Self.prefix) { uids.insert(prefix.st_uid) }
         for area in Self.watched {
@@ -105,6 +109,7 @@ struct InstallScriptHomebrew: HomebrewSystem {
 
     func reown(_ user: String) async throws {
         guard let uid = Self.account(named: user) else { throw HomebrewError.unknownOwner(user) }
+        guard uid != 0 else { throw HomebrewError.ownerIsRoot(user) }
         let skipped = try Self.reown(Self.prefix, to: uid)
         if skipped > 0 {
             print("[Astrolabe] left \(skipped) hard-linked files in \(Self.prefix) to their owners")
@@ -192,16 +197,18 @@ struct InstallScriptHomebrew: HomebrewSystem {
         guard let context = UserContext(username: user)?.setting(["NONINTERACTIVE": "1"]) else {
             throw HomebrewError.unknownOwner(user)
         }
+        guard context.uid != 0 else { throw HomebrewError.ownerIsRoot(user) }
         let (data, response) = try await Self.fetchSession.data(from: Self.installScript)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, let script = String(data: data, encoding: .utf8), !script.isEmpty else {
             throw HomebrewError.installScriptUnavailable(status: status)
         }
-        print("[Astrolabe] installing Homebrew as \(user)")
-        // What Homebrew documents, `/bin/bash -c "$(curl -fsSL …/install.sh)"`, minus a silent
-        // no-op when the fetch fails.
-        try await ProcessRunner.stream("/bin/bash", arguments: ["-c", script], as: context, timeout: ProcessRunner.Timeout.install) { line in
-            print("[Astrolabe] install.sh: \(line)")
+        try Task.checkCancellation()
+        do {
+            try await ProcessRunner.stream("/bin/bash", arguments: ["-c", script], as: context, timeout: ProcessRunner.Timeout.install)
+        } catch {
+            try Task.checkCancellation()
+            throw HomebrewError.installScriptFailed
         }
     }
 
@@ -212,7 +219,10 @@ struct InstallScriptHomebrew: HomebrewSystem {
     }
 
     func pathsAreSet() throws -> Bool {
-        guard let data = FileManager.default.contents(atPath: Self.pathsFile) else { return false }
+        guard let info = try Self.entry(Self.pathsFile),
+              info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0, info.st_mode & 0o777 == 0o644
+        else { return false }
+        let data = try Data(contentsOf: URL(fileURLWithPath: Self.pathsFile))
         return data == Data("\(Self.prefix)/bin\n".utf8)
     }
 
@@ -220,9 +230,11 @@ struct InstallScriptHomebrew: HomebrewSystem {
         guard let context = UserContext(username: user)?.prependingPath("\(Self.prefix)/bin") else {
             throw HomebrewError.unknownOwner(user)
         }
+        guard context.uid != 0 else { throw HomebrewError.ownerIsRoot(user) }
         let result = try await ProcessRunner.capture(Self.brew, arguments: ["--version"], as: context, timeout: .seconds(2 * 60))
-        guard result.isSuccess else { return nil }
-        return result.standardOutput.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        guard result.isSuccess, let version = result.standardOutput.split(whereSeparator: \.isNewline).first,
+              version.hasPrefix("Homebrew "), version.count > "Homebrew ".count else { return nil }
+        return String(version)
     }
 
     // MARK: - Private

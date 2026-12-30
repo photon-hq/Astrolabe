@@ -7,11 +7,10 @@ import Foundation
 ///
 /// ```sh
 /// echo ops | sudo tee /etc/astrolabe-homebrew-owner
-/// sudo .build/release/HomebrewEngine --dry-run   # rollout commandLineTools@…; no homebrew until CLT is there
+/// sudo .build/release/HomebrewEngine --dry-run
 /// sudo .build/release/HomebrewEngine             # installs the daemon
 /// ```
 ///
-/// CLT installs first; within about a minute of it landing, Homebrew does, owned by the owner.
 /// Write another account to the file and the prefix is re-owned, with nothing downloaded. Empty
 /// the file and Homebrew is no longer declared, which leaves it in place.
 ///
@@ -19,29 +18,30 @@ import Foundation
 /// sees the environment of the `sudo` that installed it.
 @main
 struct HomebrewApp: Astrolabe {
-    @Fact(\.homebrewOwner) var owner
+    @Environment(\.commandLineTools) var tools
+    @Environment(\.ownerFile) var ownerFile
 
     var body: some Component {
+        OwnerFile()
         CommandLineTools()
-        if let owner {
+        if tools.isReady, ownerFile.isReady, let owner = ownerFile.status, !owner.isEmpty {
             Homebrew(owner: owner)
         }
     }
 }
 
-extension Facts {
-    /// The first line of `/etc/astrolabe-homebrew-owner`, or `nil` when it's missing or empty.
-    @FactEntry(schedule: .every(.seconds(5)), read: { OwnerFile.read() })
-    var homebrewOwner: String?
+extension EnvironmentValues {
+    var ownerFile: ResourceState<String> { self[OwnerFile()] }
 }
 
-enum OwnerFile {
-    static let path = "/etc/astrolabe-homebrew-owner"
+@Resource(.readOnly)
+struct OwnerFile {
+    static let kind = "example.ownerFile"
+    let id = ResourceID("ownerFile")
+    var checkInterval: Duration { .seconds(5) }
 
-    /// Never throws: a missing file is a real reading, "no owner", not a failed one.
-    static func read() -> String? {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let owner = text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
-        return owner.isEmpty ? nil : owner
+    func read() throws -> String {
+        let text = try String(contentsOfFile: "/etc/astrolabe-homebrew-owner", encoding: .utf8)
+        return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 }

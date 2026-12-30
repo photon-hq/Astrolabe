@@ -1,7 +1,4 @@
 /// Composes components and resources: blocks, `if`, `if let`, `if`/`else`, `switch`, and `for`.
-///
-/// There are no modifiers. Anything per-resource, such as its retry policy, is a static on the
-/// resource type.
 @resultBuilder
 @MainActor
 public enum ComponentBuilder {
